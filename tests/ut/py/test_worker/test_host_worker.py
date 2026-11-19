@@ -9399,3 +9399,29 @@ def test_child_host_use_retirement_consumes_native_failure_proof(monkeypatch, re
         assert bool(uses) is recovery_required
     finally:
         harness.close()
+
+
+def test_region_sweep_precedes_child_shutdown_in_teardown(monkeypatch):
+    """Region instances are swept before teardown broadcasts child shutdown.
+
+    ``_teardown_worker_tree`` releases region instances in its pre-transport
+    batch, then closes Worker-Chip orchestration mappings, and only then stores
+    SHUTDOWN into each child mailbox. Delegated release still needs those
+    mailboxes, so the sweep stays ahead of the broadcast.
+    """
+    worker = Worker(level=3, num_sub_workers=0)
+    calls: list[str] = []
+
+    def record(name: str):
+        def recorded(*_args: object, **_kwargs: object) -> None:
+            calls.append(name)
+
+        return recorded
+
+    monkeypatch.setattr(worker, "_sweep_region_instances", record("region-sweep"))
+    monkeypatch.setattr(worker, "_close_worker_chip_orch_comm", record("worker-chip-orch-comm"))
+    monkeypatch.setattr(worker, "_broadcast_child_shutdown", record("child-shutdown"))
+
+    worker._teardown_worker_tree(startup_abort=False)
+
+    assert calls.index("region-sweep") < calls.index("worker-chip-orch-comm") < calls.index("child-shutdown")

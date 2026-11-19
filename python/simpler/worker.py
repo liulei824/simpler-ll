@@ -8552,7 +8552,7 @@ class Worker:
             return self._plan_current_region(registry, resolved, layout_summary)
 
     def _materialize_region_instance(
-        self, members, topology: SingleOwner, layout_summary: RegionLayoutSpec
+        self, members, topology: SingleOwner, layout_summary: RegionLayoutSpec, *, worker_owned: bool = False
     ) -> RegionInstance:
         self._require_ready_for_region_planning("_materialize_region_instance")
         with (
@@ -8563,7 +8563,13 @@ class Worker:
             resolved = registry.resolve_region_spec(members, topology)
             plan = self._plan_current_region(registry, resolved, layout_summary)
             return materialize_region_instance(
-                MaterializationContext(worker=self, registry=registry, plan=plan, layout=layout_summary)
+                MaterializationContext(
+                    worker=self,
+                    registry=registry,
+                    plan=plan,
+                    layout=layout_summary,
+                    worker_owned=worker_owned,
+                )
             )
 
     def _admitted_worker_chip_region_context(
@@ -10913,13 +10919,44 @@ class Worker:
             expected_device_id=expected_device_id,
         )
 
-    def _create_worker_chip_region(self, worker_id: int, payload_bytes: int, counter_bytes: int):
+    def _create_owned_worker_chip_region(self, *, worker_id: int, payload_bytes: int, counter_bytes: int):
+        """Create an L3-L2 communication region this Worker owns.
+
+        The same region object ``Orchestrator.create_worker_chip_region`` hands
+        back, with one difference: it belongs to this Worker rather than to one
+        run, so a run's fence does not reclaim it. ``Worker.close()`` does.
+
+        Valid only between runs. A call from inside an orchestration callback is
+        refused: that caller already has ``Orchestrator.create_worker_chip_region``,
+        and a region created there belongs to that run. A call while any run is
+        still in flight is refused by the same reservation every other
+        run-less device command takes.
+
+        Reclaimed only by ``Worker.close()``: a region left behind without one
+        leaks until the chip child exits.
+        """
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError(
+                "Worker._create_owned_worker_chip_region: a region created inside an orchestration callback "
+                "belongs to that run; use Orchestrator.create_worker_chip_region there"
+            )
+        with (
+            self._operation_lease("_create_owned_worker_chip_region"),
+            self._control_admission("_create_owned_worker_chip_region"),
+        ):
+            return self._create_worker_chip_region(
+                int(worker_id), int(payload_bytes), int(counter_bytes), worker_owned=True
+            )
+
+    def _create_worker_chip_region(
+        self, worker_id: int, payload_bytes: int, counter_bytes: int, *, worker_owned: bool = False
+    ):
         if payload_bytes <= 0:
             raise ValueError("create_worker_chip_region: payload_bytes must be positive")
         if counter_bytes <= 0 or counter_bytes % 4 != 0:
             raise ValueError("create_worker_chip_region: counter_bytes must be positive and a multiple of 4")
         self._validate_worker_chip_id(int(worker_id))
-        resources = self._building_run_resources
+        resources = None if worker_owned else self._building_run_resources
         instance: RegionInstance | None = None
         region = None
         required_ordered_cleanup_before = resources.requires_ordered_cleanup if resources is not None else False
@@ -10930,7 +10967,7 @@ class Worker:
             layout = RegionLayoutSpec(payload_bytes=int(payload_bytes), counter_bytes=int(counter_bytes))
             members = (at(root_path, HOST_CPU), provider)
             topology = SingleOwner(provider=provider)
-            instance = self._materialize_region_instance(members, topology, layout)
+            instance = self._materialize_region_instance(members, topology, layout, worker_owned=worker_owned)
             payload_view = instance.local_view(RegionPartKind.PAYLOAD)
             counter_view = instance.local_view(RegionPartKind.COUNTER)
             if payload_view is None or counter_view is None:

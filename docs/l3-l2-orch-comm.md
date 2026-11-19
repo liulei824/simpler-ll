@@ -45,6 +45,9 @@ region.payload_read(output_offset, host_output)
 region.free()
 ```
 
+Which call creates the region decides its lifetime. See
+[§6. Lifetime Model](#6-lifetime-model).
+
 The L3 handle exposes `descriptor_scalars`, `payload_write`, `payload_read`,
 `counter(offset)`, and `free`. Payload operations copy contiguous bytes between
 the caller's Host buffer and the region payload range. The steady-state data
@@ -308,9 +311,25 @@ All waits must use finite timeouts. Unbounded waits hide protocol deadlocks.
 
 ## 6. Lifetime Model
 
-A region belongs to one L3 orchestration execution. It may be reused by multiple
-L2 orchestration runs submitted from that execution, but the handle is invalid
-after the L3 orchestration function returns.
+**Leaving a region that belongs to the Worker without `Worker.close()` leaks
+it.** `Worker.close()` is what reclaims that region. On an abnormal process
+exit, the chip child's `provider_region_store.sweep()` is the last line of
+defense, not a substitute for `close()`.
+
+A region has one of two lifetimes, depending on which call created it.
+
+`Orchestrator.create_worker_chip_region` creates a region that belongs to one
+L3 orchestration execution. It may be reused by multiple L2 orchestration runs
+submitted from that execution, but the handle is invalid after the L3
+orchestration function returns. The run fence reclaims it. If an L3
+orchestration execution exits with live regions, runtime cleanup marks them
+released, drains submitted work, and then releases the physical resources.
+
+`Worker._create_owned_worker_chip_region` creates a region that belongs to
+this Worker. A run fence leaves it in place. `Worker.close()` reclaims it.
+The call is accepted only when no run is in flight and only from outside an
+orchestration callback. A call while a run is in flight, and a call from
+inside an orchestration callback, are both refused.
 
 The handle has three important user-visible states. A live handle allows
 payload, counter, descriptor, and `free` operations. A released handle has seen
@@ -320,9 +339,43 @@ handle means progress is no longer trusted; only cleanup remains valid.
 Physical GM release is deferred until submitted L2 work that may hold the
 descriptor has drained. This allows a region handle to become released in L3
 without freeing memory still referenced by an in-flight L2 task.
+`Worker.close()` drains in-flight run fences before it reclaims a
+Worker-owned region. If a fence is still in flight after the cleanup
+budget, close leaves the region in place and raises: `TimeoutError` when
+running out of budget is the outcome, or the earlier error when the drain
+already failed for another reason. Either way the worker stays closed and a
+later `close()` retries the drain.
 
-If an L3 orchestration execution exits with live regions, runtime cleanup marks
-them released, drains submitted work, and then releases the physical resources.
+Three uses of a Worker-owned region are currently not supported.
+
+- Host access between runs is currently not supported. The gate lets the call
+  through. Nothing orders the control reservation against the chip child's
+  mailbox, so a payload or counter operation in that gap has no order relative
+  to the child's region commands.
+- Handing the region's descriptor to a task of some run is currently not
+  supported. `descriptor_scalars()` returns ordinary integer scalars, and the
+  framework cannot recognize them as this region. The consequences are:
+
+  - Residual counters let the next run's task pass its wait immediately and
+    read the payload the previous run left behind. The task reports no error.
+    The data is silently wrong.
+  - Reusing the previous run's `payload_base` or `counter_base` across runs
+    may time out or raise a device error. A device reset in between makes
+    that GM address invalid.
+  - If that run reports an endpoint error carrying this region id, the fence
+    poison step cannot find the instance. It records
+    `data-plane failure routing failed`, and the Worker refuses further work.
+
+- Releasing the region anywhere other than `Worker.close()` is currently not
+  supported. There is no such entry. `free()` marks the handle released and
+  leaves the region in place until `Worker.close()`.
+
+Concurrent creation is not supported. Registry tracking takes no lock, so two
+overlapping creates have no defined result.
+
+A live Worker-owned region keeps joined launch closed, because the chip still
+holds a communication resource. `launch_depth` defaults to 1, so the default
+path is unaffected.
 
 ## 7. Host Buffer Requirements
 

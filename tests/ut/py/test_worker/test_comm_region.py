@@ -169,11 +169,12 @@ def _vmm_descriptor(
     )
 
 
-def _materialize_default_region(worker: Worker):
+def _materialize_default_region(worker: Worker, *, worker_owned: bool = False):
     return worker._materialize_region_instance(
         [ce.at("L3", ce.HOST_CPU), ce.at("L3/L2[1]", ce.DEVICE_AICPU)],
         ce.SingleOwner(provider=ce.at("L3/L2[1]", ce.DEVICE_AICPU)),
         ce.RegionLayoutSpec(payload_bytes=64, counter_bytes=128),
+        worker_owned=worker_owned,
     )
 
 
@@ -1160,6 +1161,42 @@ def test_registry_run_membership_cleanup_closes_only_that_run(region_worker):
     assert second_instance.state is RegionInstanceState.CLOSED
     assert _tracked(worker) == ()
     assert [item for item in calls if item[0] == "release"] == [("release", 1, 42), ("release", 1, 42)]
+
+
+def test_worker_owned_scope_survives_run_and_none_cleanup_until_sweep(region_worker):
+    worker, _calls, _leases = region_worker()
+    registry = worker._region_instance_registry
+    first = _RunResources()
+    worker._building_run_resources = first
+    try:
+        run_instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    none_instance = _materialize_default_region(worker)
+    worker_instance = _materialize_default_region(worker, worker_owned=True)
+
+    assert {run_instance, none_instance, worker_instance} == set(_tracked(worker))
+    assert registry._run_scopes[id(worker_instance)] is registry.worker_scope
+    assert registry._run_scopes[id(worker_instance)] is not None
+
+    registry.cleanup_run(first)
+    assert run_instance.state is RegionInstanceState.CLOSED
+    assert none_instance.state is RegionInstanceState.LIVE
+    assert worker_instance.state is RegionInstanceState.LIVE
+    assert id(worker_instance) in registry._instances
+    assert _tracked(worker) == (none_instance, worker_instance)
+    assert registry._run_scopes[id(worker_instance)] is registry.worker_scope
+
+    registry.cleanup_run(None)
+    assert none_instance.state is RegionInstanceState.CLOSED
+    assert worker_instance.state is RegionInstanceState.LIVE
+    assert id(worker_instance) in registry._instances
+    assert _tracked(worker) == (worker_instance,)
+    assert registry._run_scopes[id(worker_instance)] is registry.worker_scope
+
+    registry.sweep()
+    assert registry._instances == {}
+    assert _tracked(worker) == ()
 
 
 def test_registry_run_cleanup_closes_live_instances(region_worker):

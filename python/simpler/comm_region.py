@@ -346,6 +346,7 @@ class MaterializationContext:
     registry: EndpointRegistry
     plan: BackendPlan | UnsupportedRegionPlan
     layout: RegionLayoutSpec
+    worker_owned: bool = False
 
 
 @dataclass(frozen=True)
@@ -387,12 +388,23 @@ def _require_session_instance_id(value: object) -> bytes:
     return raw
 
 
+class _WorkerRegionScope:
+    """Identity token for instances this Worker owns, not any one run.
+
+    The token lives and dies with the RegionInstanceRegistry that holds it.
+    That registry is constructed once on the Worker and is never replaced.
+    """
+
+    __slots__ = ()
+
+
 class RegionInstanceRegistry:
     """Strong reachability for consumer instances. Not an ID-addressed data path."""
 
     def __init__(self) -> None:
         self._instances: dict[int, RegionInstance] = {}
         self._run_scopes: dict[int, Any] = {}
+        self.worker_scope = _WorkerRegionScope()
         self._delegated_session_instance_id: bytes | None = None
         self._next_delegated_transaction_id: int = 1
         self._delegated_admission_closed: bool = False
@@ -1012,10 +1024,13 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
     shape = validate_single_owner_region_shape(ctx)
     spec = project_region_allocation_spec(ctx.plan, ctx.layout)
     instance = RegionInstance.planned(ctx, shape)
-    resources = getattr(ctx.worker, "_building_run_resources", None)
-    ctx.worker._region_instance_registry.track(instance, resources)
-    if resources is not None:
-        resources.requires_ordered_cleanup = True
+    if ctx.worker_owned:
+        ctx.worker._region_instance_registry.track(instance, ctx.worker._region_instance_registry.worker_scope)
+    else:
+        resources = getattr(ctx.worker, "_building_run_resources", None)
+        ctx.worker._region_instance_registry.track(instance, resources)
+        if resources is not None:
+            resources.requires_ordered_cleanup = True
     allocator_state = ctx.registry._buffer_identity_allocator_state(shape.provider)
     if allocator_state is not True:
         instance._state = RegionInstanceState.CLOSED
