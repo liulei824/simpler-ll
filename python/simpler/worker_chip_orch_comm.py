@@ -20,6 +20,7 @@ from .comm_region import (
     RegionInstanceState,
     SignalTestResult,
     WaitCmp,
+    _RegionControlContextError,
 )
 
 _MAX_SIGNED_CHRONO_TIMEOUT_NS = 2**63 - 1
@@ -128,6 +129,8 @@ class WorkerChipOrchRegion:
         self._ensure_live()
         try:
             self._instance.payload_write(offset, host_buffer, nbytes)
+        except _RegionControlContextError:
+            raise
         except Exception as exc:
             self._remember_data_plane_error(exc)
             raise
@@ -136,6 +139,8 @@ class WorkerChipOrchRegion:
         self._ensure_live()
         try:
             self._instance.payload_read(offset, host_buffer, nbytes)
+        except _RegionControlContextError:
+            raise
         except Exception as exc:
             self._remember_data_plane_error(exc)
             raise
@@ -166,6 +171,8 @@ class WorkerChipOrchRegion:
     def _direct_counter_notify(self, offset: int, value: int, op: NotifyOp) -> None:
         try:
             self._instance.counter(offset).notify(int(value), NotifyOp(op))
+        except _RegionControlContextError:
+            raise
         except Exception as exc:
             self._remember_data_plane_error(exc)
             raise
@@ -173,6 +180,8 @@ class WorkerChipOrchRegion:
     def _direct_counter_test(self, offset: int, cmp_value: int, cmp: WaitCmp) -> SignalTestResult:
         try:
             return self._instance.counter(offset).test(int(cmp_value), WaitCmp(cmp))
+        except _RegionControlContextError:
+            raise
         except Exception as exc:
             self._remember_data_plane_error(exc)
             raise
@@ -182,6 +191,8 @@ class WorkerChipOrchRegion:
         try:
             return self._instance.counter(offset).wait(int(cmp_value), WaitCmp(cmp), timeout)
         except TimeoutError:
+            raise
+        except _RegionControlContextError:
             raise
         except Exception as exc:
             self._remember_data_plane_error(exc)

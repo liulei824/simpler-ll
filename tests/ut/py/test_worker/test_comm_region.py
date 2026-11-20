@@ -2964,3 +2964,23 @@ def test_typed_attachment_keeps_provider_identity(region_worker):
     assert instance._payload_attachment.native_lease is leases[0]
     assert not hasattr(instance, "_payload_mapping")
     assert not hasattr(instance, "_counter_mapping")
+
+
+def test_is_worker_owned_distinguishes_the_three_scopes(region_worker):
+    worker, _calls, _leases = region_worker()
+    registry = worker._region_instance_registry
+    run_resources = _RunResources()
+    worker._building_run_resources = run_resources
+    try:
+        run_instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    none_instance = _materialize_default_region(worker)
+    worker_instance = _materialize_default_region(worker, worker_owned=True)
+
+    assert registry.is_worker_owned(worker_instance) is True
+    assert registry.is_worker_owned(run_instance) is False
+    assert registry.is_worker_owned(none_instance) is False
+    assert registry._run_scopes[id(worker_instance)] is registry.worker_scope
+    assert registry._run_scopes[id(run_instance)] is run_resources
+    assert registry._run_scopes[id(none_instance)] is None

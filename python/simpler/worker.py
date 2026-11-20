@@ -229,6 +229,7 @@ from .comm_region import (
     RegionInstance,
     RegionInstanceRegistry,
     RegionInstanceState,
+    _RegionControlContextError,
     materialize_region_instance,
     project_region_allocation_spec,
     validate_single_owner_region_shape,
@@ -1360,26 +1361,52 @@ class _SharedExclusiveLock:
         self._shared = 0
         self._exclusive = False
         self._waiting_exclusive = 0
+        self._shared_threads: dict[int, tuple[int, str]] = {}
 
     @contextlib.contextmanager
-    def shared(self) -> Iterator[None]:
-        """Admit alongside other shared holders; excludes exclusive holders."""
+    def shared(self, holder: str = "a control command") -> Iterator[None]:
+        """Admit alongside other shared holders; excludes exclusive holders.
+
+        A nested entry keeps the outermost holder. Only that entry's exit drops the thread.
+        """
+        # Captured for release. Resuming this generator on another thread must not clear that thread.
+        tid = threading.get_ident()
         with self._cv:
             while self._exclusive or self._waiting_exclusive:
                 self._cv.wait()
             self._shared += 1
+            depth, owner = self._shared_threads.get(tid, (0, holder))
+            self._shared_threads[tid] = (depth + 1, owner)
         try:
             yield
         finally:
             with self._cv:
                 self._shared -= 1
+                depth, owner = self._shared_threads[tid]
+                if depth <= 1:
+                    del self._shared_threads[tid]
+                else:
+                    self._shared_threads[tid] = (depth - 1, owner)
                 if self._shared == 0:
                     self._cv.notify_all()
 
     @contextlib.contextmanager
-    def exclusive(self) -> Iterator[None]:
-        """Admit alone: waits out every shared holder and excludes new ones."""
+    def exclusive(self, api: str = "this operation") -> Iterator[None]:
+        """Admit alone: waits out every shared holder and excludes new ones.
+
+        Raises when this thread already holds the lock shared; that wait would never return.
+        """
+        tid = threading.get_ident()
         with self._cv:
+            held = self._shared_threads.get(tid)
+            if held is not None:
+                # No counter changes on this path: a leftover waiter blocks every new shared holder.
+                _, holder = held
+                raise RuntimeError(
+                    f"{api}: this thread already holds this Worker's run-admission serializer for {holder}; "
+                    "this call needs it exclusively and waiting here would never return. "
+                    "Leave that scope first, or make this call from another thread."
+                )
             self._waiting_exclusive += 1
             try:
                 while self._exclusive or self._shared:
@@ -1394,6 +1421,9 @@ class _SharedExclusiveLock:
                 self._exclusive = False
                 self._cv.notify_all()
 
+
+# Advice appended when a run-less device command meets runs that are still in flight.
+_RUN_IN_FLIGHT_ADVICE = "wait on the outstanding handles first, or issue it from inside a run's orchestration callback"
 
 # Which Workers this thread already holds a control reservation on. One control
 # call can be built out of others (a queue out of a region) and the serializer
@@ -10948,6 +10978,48 @@ class Worker:
                 int(worker_id), int(payload_bytes), int(counter_bytes), worker_owned=True
             )
 
+    @contextlib.contextmanager
+    def _worker_chip_region_host_access(self) -> Iterator[None]:
+        """Admit host-side data-plane access to this Worker's regions between runs.
+
+        Inside the block this thread may ``payload_write`` / ``payload_read`` and
+        read or notify counters on regions this Worker owns; outside it, and
+        outside an orchestration callback, those calls are refused.
+
+        Entering reserves the Worker the same way every run-less device command
+        does, so it is admitted only when no run is in flight, and no run is
+        admitted while the block is open. A run submitted from *this* thread inside
+        the block is refused rather than waiting on a serializer this thread is
+        already holding; one submitted from another thread waits for the block to
+        end. Hold it only around the data-plane calls that need it: the block's
+        length is exactly how long other threads cannot start a run.
+
+        Refused inside an orchestration callback, where that access is already
+        permitted, and on a Worker below level three, which admits runs without
+        this serializer.
+
+        Access only: entering and leaving changes no region's lifetime and neither
+        creates nor releases anything.
+        """
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError(
+                "Worker._worker_chip_region_host_access: host access inside an orchestration callback "
+                "is already permitted; this scope is for the gap between runs"
+            )
+        if self.level < 3:
+            raise RuntimeError("Worker._worker_chip_region_host_access: requires a hierarchical Worker")
+        # Callback-frame entry is refused above, so direct_control's callback branch
+        # does not apply. The reservation is taken directly, which is what carries
+        # the run-in-flight advice.
+        with (
+            self._operation_lease("_worker_chip_region_host_access"),
+            self._control_reservation(
+                "Worker._worker_chip_region_host_access",
+                in_flight_advice="wait for the outstanding run handles to finish before entering this scope",
+            ),
+        ):
+            yield
+
     def _create_worker_chip_region(
         self, worker_id: int, payload_bytes: int, counter_bytes: int, *, worker_owned: bool = False
     ):
@@ -11605,7 +11677,11 @@ class Worker:
             raise RuntimeError("CCU run aborted after ordinary task failure") from native_error
 
     def _domain_serialization(self):
-        return contextlib.nullcontext() if _callback_frame_for(self) is not None else self._submit_mu.exclusive()
+        return (
+            contextlib.nullcontext()
+            if _callback_frame_for(self) is not None
+            else self._submit_mu.exclusive(api="Worker domain command")
+        )
 
     def _enroll_domain_uses(self, resources: _RunResources) -> None:
         with self._child_prov_lock:
@@ -13986,7 +14062,7 @@ class Worker:
         if inside_own_callback:
             scan_hierarchical()
         else:
-            with self._submit_mu.exclusive():
+            with self._submit_mu.exclusive(api="Worker.free"):
                 scan_hierarchical()
         self._refuse_l2_free_while_in_flight(identity)
 
@@ -14420,7 +14496,7 @@ class Worker:
         teardown = self._host_group_teardown_thread == threading.get_ident()
         if teardown:
             # Child use proofs still gate cleanup after an unrelated run failure.
-            with self._submit_mu.shared():
+            with self._submit_mu.shared(holder="Worker host mapping teardown"):
                 yield
             return
         with self._operation_lease("Host mapping", allow_continuation=True), self._control_admission("Host mapping"):
@@ -14655,7 +14731,7 @@ class Worker:
             # satisfy the "never mid-callback" argument above, but this keeps the
             # ordering identical to the plain lock this used to be, and buffer release
             # is not on a hot path, so there is nothing to win by weakening it.
-            with self._submit_mu.exclusive(), self._hierarchical_start_cv:
+            with self._submit_mu.exclusive(api="Worker.release_buffer"), self._hierarchical_start_cv:
                 for handle in self._accepted_run_handles:
                     if not handle._cleanup_published and buffer.identity in handle._resources.touched_identities:
                         raise RuntimeError(f"release_buffer: {buffer.identity} is still referenced by an in-flight run")
@@ -14858,7 +14934,7 @@ class Worker:
             )
 
         while True:
-            with self._submit_mu.exclusive():
+            with self._submit_mu.exclusive(api="Worker.submit"):
                 predecessor = self._cleanup_bearing_predecessor()
                 if predecessor is None:
                     self._require_no_ordered_cleanup_failure("submit")
@@ -14960,7 +15036,27 @@ class Worker:
                     "unreclaimed and no further work is admitted; close() it"
                 ) from self._ordered_cleanup_error
 
-    def _require_region_control_context(self, api: str) -> None:
+    def _worker_owned_region_refusal_detail(self, instance: Any) -> str:
+        if instance is None:
+            return ""
+        try:
+            registry = getattr(self, "_region_instance_registry", None)
+            is_owned = getattr(registry, "is_worker_owned", None)
+            if not callable(is_owned) or not is_owned(instance):
+                return ""
+            region_id = getattr(instance, "provider_resource_id", None)
+            state = getattr(instance, "_state", None)
+            state_name = "unpublished" if state is None else getattr(state, "name", None)
+            if region_id is None or not isinstance(state_name, str) or not state_name:
+                return ""
+            return (
+                f"; region {int(region_id)} is worker-owned and {state_name}, "
+                "so enter this Worker's region host-access scope between runs"
+            )
+        except Exception:  # noqa: BLE001 -- a failure here would hide the refusal this suffix explains
+            return ""
+
+    def _require_region_control_context(self, api: str, instance: Any = None) -> None:
         frame = _callback_frame_for(self)
         if frame is not None:
             self._require_no_ordered_cleanup_failure(api)
@@ -14968,12 +15064,15 @@ class Worker:
         if id(self) in _held_control_reservations():
             self._require_no_ordered_cleanup_failure(api)
             return
-        raise RuntimeError(f"Worker.{api}: RegionInstance access requires an active orchestration/control context")
+        raise _RegionControlContextError(
+            f"Worker.{api}: RegionInstance access requires an active orchestration/control context"
+            f"{self._worker_owned_region_refusal_detail(instance)}"
+        )
 
-    def _require_region_control_before_submit(self, api: str) -> None:
+    def _require_region_control_before_submit(self, api: str, instance: Any = None) -> None:
         # close/release travels the mailbox; a ready-queue task already in the
         # same run has no defined order against that command.
-        self._require_region_control_context(api)
+        self._require_region_control_context(api, instance)
         frame = _callback_frame_for(self)
         if frame is not None and frame.has_submitted_task:
             raise RuntimeError(f"Worker.{api}: RegionInstance access cannot follow a task submission in the same run")
@@ -14999,7 +15098,7 @@ class Worker:
         return self._control_admission(api)
 
     @contextlib.contextmanager
-    def _control_reservation(self, api: str):
+    def _control_reservation(self, api: str, *, in_flight_advice: str = _RUN_IN_FLIGHT_ADVICE):
         """Reserve this worker for one command that belongs to no run.
 
         A public `Worker.malloc/free/copy_*/remote_*` outside a graph callback
@@ -15021,7 +15120,7 @@ class Worker:
         if id(self) in held:
             yield
             return
-        with self._submit_mu.shared():
+        with self._submit_mu.shared(api):
             with self._hierarchical_start_cv:
                 if self._ordered_cleanup_error is not None:
                     raise RuntimeError(
@@ -15036,8 +15135,7 @@ class Worker:
                 if live:
                     raise RuntimeError(
                         f"{api}: {len(live)} run(s) still in flight. Device control that belongs to no "
-                        "run is only ordered when nothing else is: wait on the outstanding handles first, "
-                        "or issue it from inside a run's orchestration callback"
+                        f"run is only ordered when nothing else is: {in_flight_advice}"
                     )
             held.add(id(self))
             try:

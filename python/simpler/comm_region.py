@@ -329,6 +329,10 @@ class RefusalReason(str, Enum):
     MPI_SESSION_UNAVAILABLE = "MPI_SESSION_UNAVAILABLE"
 
 
+class _RegionControlContextError(RuntimeError):
+    """This thread has no orchestration or control context for the region."""
+
+
 class MaterializationError(RuntimeError):
     pass
 
@@ -409,6 +413,9 @@ class RegionInstanceRegistry:
         self._next_delegated_transaction_id: int = 1
         self._delegated_admission_closed: bool = False
         self._delegated_allocate_dispatch_lock = threading.Lock()
+
+    def is_worker_owned(self, instance: RegionInstance) -> bool:
+        return self._run_scopes.get(id(instance)) is self.worker_scope
 
     def close_delegated_admission(self) -> None:
         self._delegated_admission_closed = True
@@ -632,21 +639,21 @@ class RegionInstance:
 
     def payload_write(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
         self._ensure_live()
-        self._worker._require_region_control_context("region_instance.payload_write")
+        self._worker._require_region_control_context("region_instance.payload_write", self)
         payload_part = self._payload_part
         assert payload_part is not None
         payload_part.write(offset, host_buffer, nbytes)
 
     def payload_read(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
         self._ensure_live()
-        self._worker._require_region_control_context("region_instance.payload_read")
+        self._worker._require_region_control_context("region_instance.payload_read", self)
         payload_part = self._payload_part
         assert payload_part is not None
         payload_part.read(offset, host_buffer, nbytes)
 
     def counter(self, offset: int):
         self._ensure_live()
-        self._worker._require_region_control_context("region_instance.counter")
+        self._worker._require_region_control_context("region_instance.counter", self)
         counter_part = self._counter_part
         assert counter_part is not None
         return counter_part.counter(offset)
@@ -665,7 +672,7 @@ class RegionInstance:
             self._state = RegionInstanceState.CLOSED
             self._worker._region_instance_registry._settle(self)
             return
-        self._worker._require_region_control_before_submit("region_instance.close")
+        self._worker._require_region_control_before_submit("region_instance.close", self)
         self._worker._region_instance_registry.close(self)
 
     def _bind_delegated_identity(self, session_instance_id: bytes, transaction_id: int, provider_path: bytes) -> None:
