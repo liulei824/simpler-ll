@@ -51,6 +51,7 @@ from simpler.comm_region import (
 )
 from simpler.orchestrator import _callback_frame_for, _callback_run
 from simpler.worker import Worker, _Lifecycle, _RunResources
+from simpler.worker_chip_orch_comm import WorkerChipOrchRegion, worker_chip_orch_region_desc_from_local_views
 
 
 def _ready(worker: Worker) -> Worker:
@@ -2984,3 +2985,302 @@ def test_is_worker_owned_distinguishes_the_three_scopes(region_worker):
     assert registry._run_scopes[id(worker_instance)] is registry.worker_scope
     assert registry._run_scopes[id(run_instance)] is run_resources
     assert registry._run_scopes[id(none_instance)] is None
+
+
+def _orch_region_for(worker: Worker, instance: RegionInstance) -> WorkerChipOrchRegion:
+    payload = instance.local_view(RegionPartKind.PAYLOAD)
+    counter = instance.local_view(RegionPartKind.COUNTER)
+    assert payload is not None
+    assert counter is not None
+    desc = worker_chip_orch_region_desc_from_local_views(instance.provider_resource_id, payload, counter)
+    return WorkerChipOrchRegion(worker, instance, desc)
+
+
+def test_record_data_plane_failure_finds_a_worker_owned_instance(region_worker):
+    worker, calls, _leases = region_worker()
+    instance = _materialize_default_region(worker, worker_owned=True)
+    resources = _RunResources()
+    error = RuntimeError("issued local operation failed")
+    found = worker._region_instance_registry.record_data_plane_failure(resources, instance.provider_resource_id, error)
+    assert found is instance
+    assert instance.data_plane_error is error
+    assert instance.state is RegionInstanceState.LIVE
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_worker_owned_endpoint_error_poisons_only_the_region(region_worker):
+    worker, calls, _leases = region_worker()
+    instance = _materialize_default_region(worker, worker_owned=True)
+    resources = _RunResources()
+    error = _endpoint_error(instance.provider_resource_id)
+    assert worker._poison_worker_chip_region_from_endpoint_error(error, resources) is True
+    assert instance.data_plane_error is error
+    assert worker._ordered_cleanup_error is None
+    worker._require_no_ordered_cleanup_failure("submit")
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_a_run_owned_region_still_routes_while_a_worker_owned_one_is_live(region_worker):
+    worker, _calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        run_owned = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    worker_owned = _materialize_default_region(worker, worker_owned=True)
+    run_owned._provider_resource_id = 42
+    worker_owned._provider_resource_id = 43
+    error = _endpoint_error(42)
+    assert worker._poison_worker_chip_region_from_endpoint_error(error, resources) is True
+    assert run_owned.data_plane_error is error
+    assert worker_owned.data_plane_error is None
+    assert worker._ordered_cleanup_error is not None
+    with pytest.raises(RuntimeError, match="no further work is admitted"):
+        worker._require_no_ordered_cleanup_failure("test")
+
+
+def test_ambiguous_endpoint_error_routes_to_no_instance(region_worker):
+    worker, _calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        run_owned = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    worker_owned = _materialize_default_region(worker, worker_owned=True)
+    run_owned._provider_resource_id = 42
+    worker_owned._provider_resource_id = 42
+    assert worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(42), resources) is True
+    assert run_owned.data_plane_error is None
+    assert worker_owned.data_plane_error is None
+    with pytest.raises(RuntimeError, match="no further work is admitted"):
+        worker._require_no_ordered_cleanup_failure("test")
+
+
+def test_two_worker_owned_instances_with_one_id_route_to_no_instance(region_worker):
+    worker, _calls, _leases = region_worker()
+    first = _materialize_default_region(worker, worker_owned=True)
+    second = _materialize_default_region(worker, worker_owned=True)
+    second._provider_resource_id = first.provider_resource_id
+    resources = _RunResources()
+    assert (
+        worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(first.provider_resource_id), resources)
+        is True
+    )
+    assert first.data_plane_error is None
+    assert second.data_plane_error is None
+    with pytest.raises(RuntimeError, match="no further work is admitted"):
+        worker._require_no_ordered_cleanup_failure("test")
+
+
+def test_run_owned_unique_match_message_and_cleanup_are_unchanged(region_worker):
+    worker, calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    resource_id = instance.provider_resource_id
+    assert worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(resource_id), resources) is True
+    observed = str(worker._ordered_cleanup_error)
+    assert observed == (
+        f"region instance: issued local operation failed for resource {resource_id}; no further work is admitted"
+    )
+    worker._region_instance_registry.cleanup_run(resources)
+    assert instance.state is RegionInstanceState.CLOSED
+    assert _tracked(worker) == ()
+    assert calls.count(("release", 1, 42)) == 1
+
+
+def test_unknown_resource_message_is_unchanged(region_worker):
+    worker, calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    unknown_id = 99
+    assert worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(unknown_id), resources) is True
+    observed = str(worker._ordered_cleanup_error)
+    assert observed == (
+        f"region instance: data-plane failure routing failed for resource {unknown_id}; no further work is admitted"
+    )
+    assert instance.data_plane_error is None
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_ambiguous_match_message_is_unchanged(region_worker):
+    worker, calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        first = _materialize_default_region(worker)
+        second = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    second._provider_resource_id = first.provider_resource_id
+    resource_id = first.provider_resource_id
+    assert worker._poison_worker_chip_region_from_endpoint_error(_endpoint_error(resource_id), resources) is True
+    observed = str(worker._ordered_cleanup_error)
+    assert observed == (
+        f"region instance: data-plane failure routing failed for resource {resource_id}; no further work is admitted"
+    )
+    assert first.data_plane_error is None
+    assert second.data_plane_error is None
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_the_failure_lookup_set_is_this_run_plus_the_worker_scope(region_worker):
+    worker, calls, _leases = region_worker()
+    registry = worker._region_instance_registry
+    run_a = _RunResources()
+    run_b = _RunResources()
+    worker._building_run_resources = run_a
+    try:
+        scoped_a = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    owned = _materialize_default_region(worker, worker_owned=True)
+    worker._building_run_resources = run_b
+    try:
+        scoped_b = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    scoped_a._provider_resource_id = 42
+    owned._provider_resource_id = 43
+    scoped_b._provider_resource_id = 44
+    error_a = RuntimeError("issued local operation failed")
+    error_owned = RuntimeError("issued local operation failed")
+    assert registry.record_data_plane_failure(run_a, 42, error_a) is scoped_a
+    assert registry.record_data_plane_failure(run_a, 43, error_owned) is owned
+    assert scoped_a.data_plane_error is error_a
+    assert owned.data_plane_error is error_owned
+    with pytest.raises(MaterializationError) as excinfo:
+        registry.record_data_plane_failure(run_a, 44, RuntimeError("unused"))
+    assert str(excinfo.value) == "no region instance for resource 44"
+    assert scoped_b.data_plane_error is None
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_worker_owned_poisoned_message_names_the_lifetime(region_worker):
+    worker, _calls, _leases = region_worker()
+    instance = _materialize_default_region(worker, worker_owned=True)
+    resources = _RunResources()
+    error = RuntimeError("issued local operation failed")
+    worker._region_instance_registry.record_data_plane_failure(resources, instance.provider_resource_id, error)
+    region = _orch_region_for(worker, instance)
+    with pytest.raises(RuntimeError) as excinfo:
+        region.descriptor_scalars()
+    observed = str(excinfo.value)
+    assert observed == f"L3-L2 worker-owned region {instance.provider_resource_id} is poisoned"
+
+
+def test_run_owned_poisoned_message_is_unchanged(region_worker):
+    worker, _calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    error = RuntimeError("issued local operation failed")
+    worker._region_instance_registry.record_data_plane_failure(resources, instance.provider_resource_id, error)
+    region = _orch_region_for(worker, instance)
+    with pytest.raises(RuntimeError) as excinfo:
+        region.descriptor_scalars()
+    observed = str(excinfo.value)
+    assert observed == f"L3-L2 region {instance.provider_resource_id} is poisoned"
+
+
+def _close_attempts(lease: _FakeLease) -> list[str]:
+    """Count every close entry, including one the lease itself would ignore."""
+    attempts: list[str] = []
+    original = lease.close
+
+    def close() -> None:
+        attempts.append(lease._name)
+        original()
+
+    lease.close = close  # type: ignore[method-assign]
+    return attempts
+
+
+def test_worker_owned_endpoint_error_releases_each_region_once_on_close(region_worker):
+    worker, calls, leases = region_worker()
+    instance_a = _materialize_default_region(worker, worker_owned=True)
+    instance_b = _materialize_default_region(worker, worker_owned=True)
+    instance_a._provider_resource_id = 42
+    instance_b._provider_resource_id = 43
+    id_a = instance_a.provider_resource_id
+    id_b = instance_b.provider_resource_id
+    assert id_a != id_b
+    assert instance_a._payload_attachment is not None
+    assert instance_a._counter_attachment is not None
+    assert instance_b._payload_attachment is not None
+    assert instance_b._counter_attachment is not None
+    attempts = {
+        id_a: {
+            "payload": _close_attempts(instance_a._payload_attachment.native_lease),
+            "counter": _close_attempts(instance_a._counter_attachment.native_lease),
+        },
+        id_b: {
+            "payload": _close_attempts(instance_b._payload_attachment.native_lease),
+            "counter": _close_attempts(instance_b._counter_attachment.native_lease),
+        },
+    }
+    # The stand-in records the last allocated resource id on every release.
+    # Stamp the id of the transaction actually being released so the log groups by region.
+    native = worker._worker
+    region_of_transaction = {
+        instance_a._delegated_transaction_id: id_a,
+        instance_b._delegated_transaction_id: id_b,
+    }
+    dispatch_release = worker._dispatch_delegated_release
+
+    def release_stamped_with_region(*, session_instance_id, transaction_id, provider_path):
+        native._last_resource_id = region_of_transaction[int(transaction_id)]
+        return dispatch_release(
+            session_instance_id=session_instance_id,
+            transaction_id=transaction_id,
+            provider_path=provider_path,
+        )
+
+    worker._dispatch_delegated_release = release_stamped_with_region
+    resources = _RunResources()
+    error = _endpoint_error(id_a)
+    assert worker._poison_worker_chip_region_from_endpoint_error(error, resources) is True
+    assert instance_a.data_plane_error is error
+    assert instance_b.data_plane_error is None
+    assert worker._ordered_cleanup_error is None
+    assert [item for item in calls if item[0] in ("release", "mapping_close")] == []
+    assert [lease.closed for lease in leases] == [False, False, False, False]
+    assert attempts[id_a] == {"payload": [], "counter": []}
+    assert attempts[id_b] == {"payload": [], "counter": []}
+
+    worker._region_instance_registry.sweep()
+
+    # The stand-in names a lease "payload" only for the first import. Later payload
+    # leases are named "counter", so part identity is the attachment, not that string.
+    for region_id, parts in ((id_a, attempts[id_a]), (id_b, attempts[id_b])):
+        assert len(parts["payload"]) == 1
+        assert len(parts["counter"]) == 1
+        assert calls.count(("release", instance_a.worker_id, region_id)) == 1
+    assert sum(1 for item in calls if item[0] == "release") == 2
+    assert sum(1 for item in calls if item[0] == "mapping_close") == 4
+    assert instance_a.state is RegionInstanceState.CLOSED
+    assert instance_b.state is RegionInstanceState.CLOSED
+    assert _tracked(worker) == ()
+    assert worker._region_instance_registry._instances == {}
+
+
+def test_record_data_plane_failure_on_the_worker_scope_matches_once(region_worker):
+    worker, _calls, _leases = region_worker()
+    instance = _materialize_default_region(worker, worker_owned=True)
+    registry = worker._region_instance_registry
+    error = RuntimeError("issued local operation failed")
+    found = registry.record_data_plane_failure(registry.worker_scope, instance.provider_resource_id, error)
+    assert found is instance
+    assert instance.data_plane_error is error

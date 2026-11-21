@@ -166,6 +166,8 @@ class WorkerChipOrchRegion:
         if self._released:
             raise RuntimeError(f"L3-L2 region {self.region_id} has been released")
         if self._instance.data_plane_error is not None:
+            if self._owner._region_instance_registry.is_worker_owned(self._instance):
+                raise RuntimeError(f"L3-L2 worker-owned region {self.region_id} is poisoned")
             raise RuntimeError(f"L3-L2 region {self.region_id} is poisoned")
 
     def _direct_counter_notify(self, offset: int, value: int, op: NotifyOp) -> None:

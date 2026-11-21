@@ -10773,13 +10773,15 @@ class Worker:
         if region_id == 0:
             return False
         try:
-            self._region_instance_registry.record_data_plane_failure(resources, region_id, exc)
+            instance = self._region_instance_registry.record_data_plane_failure(resources, region_id, exc)
         except MaterializationError as routing:
             self._record_unreclaimable(
                 f"region instance: data-plane failure routing failed for resource {region_id}; "
                 "no further work is admitted",
                 routing,
             )
+            return True
+        if self._region_instance_registry.is_worker_owned(instance):
             return True
         self._record_unreclaimable(
             f"region instance: issued local operation failed for resource {region_id}; no further work is admitted",

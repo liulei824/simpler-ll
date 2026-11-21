@@ -275,6 +275,14 @@ wrapper guarantees the target value cannot be skipped.
 
 Counter reset is expressed as `notify(0, NotifyOp.Set)`.
 
+A region that belongs to the Worker keeps its counter values across
+`worker.run`. The framework does not zero them between runs. The only writer
+of a counter is the side the protocol assigns. The next run's task must not
+assume a counter starts at 0. Continue from the previous run's ending value,
+or wait with `GT` or `GE` against a known starting value. A leftover non-zero
+count lets a task that waits for `GE` from 1 pass immediately and read the
+payload the previous run left behind.
+
 ## 5. Ordering
 
 A single stream-style round can follow this order:
@@ -346,25 +354,23 @@ running out of budget is the outcome, or the earlier error when the drain
 already failed for another reason. Either way the worker stays closed and a
 later `close()` retries the drain.
 
-Three uses of a Worker-owned region are currently not supported.
+Two uses of a Worker-owned region are supported under the constraints below.
+Releasing it anywhere other than `Worker.close()` is not.
 
-- Host access between runs is currently not supported. The gate lets the call
-  through. Nothing orders the control reservation against the chip child's
-  mailbox, so a payload or counter operation in that gap has no order relative
-  to the child's region commands.
-- Handing the region's descriptor to a task of some run is currently not
-  supported. `descriptor_scalars()` returns ordinary integer scalars, and the
-  framework cannot recognize them as this region. The consequences are:
+- Host access between runs goes through
+  `Worker._worker_chip_region_host_access`. Inside that block the calling
+  thread may read and write the payload and the counters. Outside the block,
+  and outside an orchestration callback, that access is refused.
+- Handing the region's descriptor to a task of some run is supported, with
+  three constraints:
 
-  - Residual counters let the next run's task pass its wait immediately and
-    read the payload the previous run left behind. The task reports no error.
-    The data is silently wrong.
-  - Reusing the previous run's `payload_base` or `counter_base` across runs
-    may time out or raise a device error. A device reset in between makes
-    that GM address invalid.
-  - If that run reports an endpoint error carrying this region id, the fence
-    poison step cannot find the instance. It records
-    `data-plane failure routing failed`, and the Worker refuses further work.
+  - Counters keep their values across runs. See Signal Counters. The next
+    task must not assume they start at 0.
+  - `payload_base` and `counter_base` stay valid across runs only when no
+    device reset happens in between. A device reset makes those GM addresses
+    invalid, and the framework does not detect that on the region.
+  - An endpoint error that carries this region id is routed as described in
+    Error Handling.
 
 - Releasing the region anywhere other than `Worker.close()` is currently not
   supported. There is no such entry. `free()` marks the handle released and
@@ -429,7 +435,24 @@ operation, counter address, operand, observed counter, kind, and message. The
 current L3 Host poisoning path does not receive structured cross-level fatal
 metadata; it depends on the wrapper's canonical fatal text format:
 `L3-L2 endpoint error ... region=<id>`. When multiple live regions exist, the
-L3 Host poisons only the region parsed from that text.
+L3 Host poisons only the region parsed from that text. The lookup set is the
+regions of this run plus the regions this Worker itself holds. The failure is
+recorded on a region only when exactly one region in that set matches. When
+that region is one the Worker holds, the framework does not refuse the
+Worker's later work on account of this routing. In the behavior observed so
+far on a5 onboard, if the on-card task ends in a fatal error, the device is
+reset and every region resident on that Worker is no longer usable; not
+refusing later work does not mean those regions can still be used. In that
+same observation, a fatal on the card does not deliver its text to the host,
+which receives a numeric error code, so this text lookup does not run for
+that fatal. If the id matches more than one region, or none, the framework
+does not guess: it records the failure on none of them, and the Worker
+refuses further work until `close()`.
+
+Once a Worker-owned region is poisoned, a later access fails with an error
+that names the region id and says the region is worker-owned. Nothing clears
+the poison, so the region cannot be used again. `Worker.close()` reclaims it,
+and a new region has to be created.
 
 ## 9. Platform Support
 

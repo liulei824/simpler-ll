@@ -3393,3 +3393,105 @@ def test_free_from_inside_the_host_access_scope_is_refused():
             assert worker._submit_mu._waiting_exclusive == 0
     finally:
         _release_started_worker(worker, shm)
+
+
+def _install_delegated_allocate_probe(worker: Worker) -> list[dict[str, object]]:
+    allocates: list[dict[str, object]] = []
+    original = worker._dispatch_delegated_allocate
+
+    def _probe(staged):
+        allocates.append({"nbytes": len(staged)})
+        return original(staged)
+
+    worker._dispatch_delegated_allocate = _probe
+    return allocates
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_worker_owned_region_allocates_once_across_runs(platform):
+    _sim_runtime_or_skip(platform)
+
+    worker = Worker(
+        level=3,
+        device_ids=[0],
+        platform=platform,
+        runtime="tensormap_and_ringbuffer",
+        num_sub_workers=0,
+    )
+    worker.init()
+    try:
+        # Probe before the region exists, so the count starts at zero and is one after create.
+        allocates = _install_delegated_allocate_probe(worker)
+        releases = _install_delegated_release_probe(worker)
+        assert allocates == []
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        owned_identity = _owned_release_identity(region)
+        registry = worker._region_instance_registry
+        assert len(allocates) == 1
+
+        def orch(_orch_handle, _args, _cfg):
+            return None
+
+        for _ in range(3):
+            worker.run(orch)
+
+        allocate_count = len(allocates)
+        next_transaction_id = registry._next_delegated_transaction_id
+        print(
+            f"worker-owned platform={platform} allocate_count={allocate_count} "
+            f"next_delegated_transaction_id={next_transaction_id}",
+            flush=True,
+        )
+        assert allocate_count == 1
+        assert next_transaction_id == 2
+        _assert_owned_region_live(region, registry)
+        assert releases == []
+
+        worker.close()
+        release_count = len(_releases_for_identity(releases, owned_identity))
+        print(
+            f"worker-owned platform={platform} release_count_after_close={release_count}",
+            flush=True,
+        )
+        assert release_count == 1
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_run_owned_regions_allocate_once_per_run(platform):
+    _sim_runtime_or_skip(platform)
+
+    worker = Worker(
+        level=3,
+        device_ids=[0],
+        platform=platform,
+        runtime="tensormap_and_ringbuffer",
+        num_sub_workers=0,
+    )
+    worker.init()
+    try:
+        allocates = _install_delegated_allocate_probe(worker)
+        registry = worker._region_instance_registry
+        created = []
+
+        def orch(orch_handle, _args, _cfg):
+            created.append(orch_handle.create_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128))
+
+        for run_index in range(3):
+            worker.run(orch)
+            assert len(created) == run_index + 1
+            assert created[run_index].expired is True
+
+        allocate_count = len(allocates)
+        next_transaction_id = registry._next_delegated_transaction_id
+        print(
+            f"run-owned platform={platform} allocate_count={allocate_count} "
+            f"next_delegated_transaction_id={next_transaction_id}",
+            flush=True,
+        )
+        assert allocate_count == 3
+        assert next_transaction_id == 4
+        assert registry._instances == {}
+    finally:
+        worker.close()

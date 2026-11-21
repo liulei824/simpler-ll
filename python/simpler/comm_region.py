@@ -498,10 +498,12 @@ class RegionInstanceRegistry:
         if errors:
             raise errors[0]
 
-    def record_data_plane_failure(self, run_scope: Any, resource_id: int, error: BaseException) -> None:
+    def record_data_plane_failure(self, run_scope: Any, resource_id: int, error: BaseException) -> RegionInstance:
         resource_id = int(resource_id)
         matches = [
-            instance for instance in self._iter_run(run_scope) if int(instance.provider_resource_id) == resource_id
+            instance
+            for instance in self._iter_run_or_worker(run_scope)
+            if int(instance.provider_resource_id) == resource_id
         ]
         if not matches:
             raise MaterializationError(f"no region instance for resource {resource_id}")
@@ -510,6 +512,7 @@ class RegionInstanceRegistry:
         instance = matches[0]
         if instance._data_plane_error is None:
             instance._data_plane_error = error
+        return instance
 
     def record_data_plane_failure_by_allocation_identity(
         self,
@@ -535,6 +538,11 @@ class RegionInstanceRegistry:
         instance = matches[0]
         if instance._data_plane_error is None:
             instance._data_plane_error = error
+
+    def _iter_run_or_worker(self, run_scope: Any) -> tuple[RegionInstance, ...]:
+        if run_scope is self.worker_scope:
+            return self._iter_run(run_scope)
+        return self._iter_run(run_scope) + self._iter_run(self.worker_scope)
 
     def _iter_run(self, run_scope: Any) -> tuple[RegionInstance, ...]:
         return tuple(instance for key, instance in self._instances.items() if self._run_scopes[key] is run_scope)
