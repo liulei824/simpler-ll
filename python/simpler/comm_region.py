@@ -573,7 +573,6 @@ class RegionInstance:
             f"payload={int(self.layout.payload_bytes)} counter={int(self.layout.counter_bytes)}"
         )
         self._worker = ctx.worker
-        self._cleanup_resources = getattr(ctx.worker, "_building_run_resources", None)
         self._payload_attachment: _RegionPartAttachment | None = None
         self._counter_attachment: _RegionPartAttachment | None = None
         self._payload_part: PayloadPart | None = None

@@ -118,9 +118,6 @@ class WorkerChipOrchRegion:
         except MaterializationError:
             return True
 
-    def _validate_host_buffer(self, buffer: Any) -> None:
-        self._owner._validate_worker_chip_orch_comm_host_buffer(buffer)
-
     def descriptor_scalars(self) -> list[int]:
         self._ensure_live()
         return self._descriptor.scalars()

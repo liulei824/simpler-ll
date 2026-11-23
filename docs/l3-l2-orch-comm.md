@@ -178,8 +178,10 @@ ranges — one for PAYLOAD, one for COUNTER — exports each through its own
 shareable handle, and returns the import metadata to the parent. The parent
 imports both and closes both mapped VMM imports before the child frees the
 physical allocations. The native import remains provisionally owned until the
-Python region is published into its run. An interruption during import, wrapper
-construction, or run publication closes the parent mapping and rolls back the
+Python region is published. A region that belongs to a run is published into
+that run. A region that belongs to the Worker is published onto the Worker and
+is not reclaimed when the run ends. An interruption during import, wrapper
+construction, or that publication closes the parent mapping and rolls back the
 child region instead of leaving either resource untracked.
 
 Every native payload, counter, and wait operation holds a lease on that parent

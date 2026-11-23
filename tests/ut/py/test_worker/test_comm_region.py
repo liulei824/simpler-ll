@@ -512,6 +512,7 @@ class _FakeLease:
         *,
         fail_close: bool = False,
         mapped_base: Optional[int] = 0,
+        worker: Any = None,
     ) -> None:
         self._calls = calls
         self._name = name
@@ -519,12 +520,17 @@ class _FakeLease:
         self.mapped_base = None if mapped_base is None else int(mapped_base)
         self.closed = False
         self._fail_close = fail_close
+        self._worker = worker
 
     def close(self) -> None:
+        record_region = self._worker is not None and getattr(self._worker, "_mapping_close_records_region", False)
+        if record_region:
+            self._calls.append(("mapping_close", self._name, _region_id_of_lease(self._worker, self)))
         if self.closed:
             return
         self.closed = True
-        self._calls.append(("mapping_close", self._name))
+        if not record_region:
+            self._calls.append(("mapping_close", self._name))
         if self._fail_close:
             raise RuntimeError(f"{self._name} mapping close failed")
 
@@ -654,6 +660,22 @@ def _committed_success(
     return result, payload_view, counter_view
 
 
+def _lease_name(part: Optional[RegionPartKind]) -> str:
+    if part is RegionPartKind.PAYLOAD:
+        return "payload"
+    if part is RegionPartKind.COUNTER:
+        return "counter"
+    raise AssertionError(f"imported region part {part!r} is neither payload nor counter")
+
+
+def _region_id_of_lease(worker: Any, lease: _FakeLease) -> int:
+    for instance in worker._region_instance_registry._instances.values():
+        for attachment in (instance._payload_attachment, instance._counter_attachment):
+            if attachment is not None and attachment.native_lease is lease:
+                return int(instance.provider_resource_id)
+    raise AssertionError("mapping close has no owning region")
+
+
 @pytest.fixture
 def region_worker(monkeypatch):
     def build(
@@ -680,18 +702,19 @@ def region_worker(monkeypatch):
         monkeypatch.setattr(worker, "_consume_worker_host_mapped_cleanup_error", lambda _api: None)
 
         def fake_import(_worker_id, _resource_id, descriptor, *, part=None, expected_device_id=None):
-            name = "payload" if not leases else "counter"
+            name = _lease_name(part)
             lease = _FakeLease(
                 calls,
                 name,
                 handle=100 + len(leases),
                 fail_close=fail_mapping_close,
-                mapped_base=0 if name == "payload" else 64,
+                mapped_base=0 if part is RegionPartKind.PAYLOAD else 64,
+                worker=worker,
             )
             calls.append(("import", name, int(descriptor.nbytes), part))
-            if fail_first_import and name == "payload":
+            if fail_first_import and part is RegionPartKind.PAYLOAD:
                 raise RuntimeError("first import failed")
-            if fail_second_import and name == "counter":
+            if fail_second_import and part is RegionPartKind.COUNTER:
                 raise RuntimeError("second import failed")
             leases.append(lease)
             return lease
@@ -1423,13 +1446,13 @@ def _install_mapped_base_imports(
     fail_close: bool = False,
 ) -> None:
     def fake_import(_worker_id, _resource_id, descriptor, *, part=None, expected_device_id=None):
-        name = "payload" if not leases else "counter"
+        name = _lease_name(part)
         lease = _FakeLease(
             calls,
             name,
             handle=100 + len(leases),
             fail_close=fail_close,
-            mapped_base=payload_base if name == "payload" else counter_base,
+            mapped_base=payload_base if part is RegionPartKind.PAYLOAD else counter_base,
         )
         calls.append(("import", name, int(descriptor.nbytes), part))
         leases.append(lease)
@@ -3195,21 +3218,9 @@ def test_run_owned_poisoned_message_is_unchanged(region_worker):
     assert observed == f"L3-L2 region {instance.provider_resource_id} is poisoned"
 
 
-def _close_attempts(lease: _FakeLease) -> list[str]:
-    """Count every close entry, including one the lease itself would ignore."""
-    attempts: list[str] = []
-    original = lease.close
-
-    def close() -> None:
-        attempts.append(lease._name)
-        original()
-
-    lease.close = close  # type: ignore[method-assign]
-    return attempts
-
-
 def test_worker_owned_endpoint_error_releases_each_region_once_on_close(region_worker):
     worker, calls, leases = region_worker()
+    worker._mapping_close_records_region = True
     instance_a = _materialize_default_region(worker, worker_owned=True)
     instance_b = _materialize_default_region(worker, worker_owned=True)
     instance_a._provider_resource_id = 42
@@ -3221,16 +3232,6 @@ def test_worker_owned_endpoint_error_releases_each_region_once_on_close(region_w
     assert instance_a._counter_attachment is not None
     assert instance_b._payload_attachment is not None
     assert instance_b._counter_attachment is not None
-    attempts = {
-        id_a: {
-            "payload": _close_attempts(instance_a._payload_attachment.native_lease),
-            "counter": _close_attempts(instance_a._counter_attachment.native_lease),
-        },
-        id_b: {
-            "payload": _close_attempts(instance_b._payload_attachment.native_lease),
-            "counter": _close_attempts(instance_b._counter_attachment.native_lease),
-        },
-    }
     # The stand-in records the last allocated resource id on every release.
     # Stamp the id of the transaction actually being released so the log groups by region.
     native = worker._worker
@@ -3257,19 +3258,16 @@ def test_worker_owned_endpoint_error_releases_each_region_once_on_close(region_w
     assert worker._ordered_cleanup_error is None
     assert [item for item in calls if item[0] in ("release", "mapping_close")] == []
     assert [lease.closed for lease in leases] == [False, False, False, False]
-    assert attempts[id_a] == {"payload": [], "counter": []}
-    assert attempts[id_b] == {"payload": [], "counter": []}
 
     worker._region_instance_registry.sweep()
 
-    # The stand-in names a lease "payload" only for the first import. Later payload
-    # leases are named "counter", so part identity is the attachment, not that string.
-    for region_id, parts in ((id_a, attempts[id_a]), (id_b, attempts[id_b])):
-        assert len(parts["payload"]) == 1
-        assert len(parts["counter"]) == 1
-        assert calls.count(("release", instance_a.worker_id, region_id)) == 1
-    assert sum(1 for item in calls if item[0] == "release") == 2
+    worker_id = instance_a.worker_id
+    for region_id in (id_a, id_b):
+        assert calls.count(("mapping_close", "payload", region_id)) == 1
+        assert calls.count(("mapping_close", "counter", region_id)) == 1
+        assert calls.count(("release", worker_id, region_id)) == 1
     assert sum(1 for item in calls if item[0] == "mapping_close") == 4
+    assert sum(1 for item in calls if item[0] == "release") == 2
     assert instance_a.state is RegionInstanceState.CLOSED
     assert instance_b.state is RegionInstanceState.CLOSED
     assert _tracked(worker) == ()
