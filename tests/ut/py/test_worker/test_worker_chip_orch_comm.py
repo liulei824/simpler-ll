@@ -3495,3 +3495,500 @@ def test_sim_run_owned_regions_allocate_once_per_run(platform):
         assert registry._instances == {}
     finally:
         worker.close()
+
+
+def _owned_region(worker: Worker, monkeypatch):
+    _stub_region_data_plane(monkeypatch)
+    return worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+
+
+def _run_owned_region(worker: Worker, monkeypatch):
+    resources = worker_module._RunResources()
+    worker._building_run_resources = resources
+    _stub_region_data_plane(monkeypatch)
+    region = worker._create_worker_chip_region(0, 64, 128)
+    worker._building_run_resources = None
+    return resources, region
+
+
+def _not_worker_owned_release_message(region_id: int, state_name: str) -> str:
+    return (
+        f"Worker._release_owned_worker_chip_region: region {region_id} is not worker-owned and "
+        f"{state_name}; a region that belongs to a run is reclaimed by that run's fence"
+    )
+
+
+def _callback_release_message(region_id: int, state_name: str) -> str:
+    return (
+        f"Worker._release_owned_worker_chip_region: region {region_id} is worker-owned and {state_name}; "
+        "it cannot be released from inside an orchestration callback, where this run's tasks may still "
+        "hold its descriptor; release it between runs"
+    )
+
+
+def _released_worker_owned_message(region_id: int) -> str:
+    return f"L3-L2 worker-owned region {region_id} has been released; create a new region to continue"
+
+
+def _reclaim_failed_worker_owned_message(region_id: int) -> str:
+    return (
+        f"L3-L2 worker-owned region {region_id} could not be fully reclaimed; no further work "
+        "is admitted on this Worker, which has to be closed"
+    )
+
+
+def _closed_worker_owned_message(region_id: int) -> str:
+    return (
+        f"L3-L2 worker-owned region {region_id} was reclaimed when this Worker closed; "
+        "create a new region on a new Worker"
+    )
+
+
+def _in_flight_release_message(region_id: int, state_name: str) -> str:
+    return (
+        "Worker._release_owned_worker_chip_region: 1 run(s) still in flight. Device control that belongs to no "
+        f"run is only ordered when nothing else is: region {region_id} is worker-owned and {state_name}; "
+        "wait for the outstanding run handles to finish, then release it between runs"
+    )
+
+
+def _unreclaimable_release_message() -> str:
+    return (
+        "Worker._release_owned_worker_chip_region: a prior run's ordered cleanup failed, so this worker's "
+        "device state is unreclaimed and no further work is admitted; close() it"
+    )
+
+
+def test_releasing_a_worker_owned_region_closes_it_and_releases_once(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_releasing_a_worker_owned_region_twice_is_a_quiet_no_op(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._release_owned_worker_chip_region(region)
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_second_release_is_a_no_op_even_while_a_run_is_in_flight(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    handle = worker_module.RunHandle(worker, 1, ())
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._release_owned_worker_chip_region(region)
+        worker._accepted_run_handles.add(handle)
+        assert handle._cleanup_published is False
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_access_after_release_names_the_lifetime_and_the_release(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        with worker._worker_chip_region_host_access():
+            counter = region.counter(0)
+        worker._release_owned_worker_chip_region(region)
+        released = _released_worker_owned_message(region.region_id)
+        payload = _host_payload()
+        for call in (
+            lambda: region.payload_write(0, payload, nbytes=8),
+            lambda: region.payload_read(0, payload, nbytes=8),
+            lambda: region.counter(0),
+            lambda: region.descriptor_scalars(),
+            lambda: counter.notify(1, NotifyOp.Set),
+        ):
+            _assert_exact_runtime_error(call, released)
+        assert fake_c_worker.release_calls == [(0, 1)]
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_run_owned_region_still_expires_with_the_unchanged_message(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    try:
+        resources, region = _run_owned_region(worker, monkeypatch)
+        worker._region_instance_registry.cleanup_run(resources)
+        _assert_exact_runtime_error(
+            lambda: region.descriptor_scalars(),
+            f"L3-L2 region {region.region_id} expired after orchestration run",
+        )
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_releasing_while_a_run_is_in_flight_is_refused(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    handle = worker_module.RunHandle(worker, 1, ())
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._accepted_run_handles.add(handle)
+        assert handle._cleanup_published is False
+        _assert_exact_runtime_error(
+            lambda: worker._release_owned_worker_chip_region(region),
+            _in_flight_release_message(region.region_id, "LIVE"),
+        )
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+        assert fake_c_worker.release_calls == []
+        worker._accepted_run_handles.discard(handle)
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_close_after_an_explicit_release_does_not_release_again(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._release_owned_worker_chip_region(region)
+        worker._sweep_region_instances()
+        worker._close_worker_chip_orch_comm()
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_releasing_inside_an_orchestration_callback_is_refused(monkeypatch):
+    from simpler.orchestrator import _callback_run
+
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        with _callback_run(1, worker):
+            _assert_exact_runtime_error(
+                lambda: worker._release_owned_worker_chip_region(region),
+                _callback_release_message(region.region_id, "LIVE"),
+            )
+        assert fake_c_worker.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_poisoned_worker_owned_region_can_still_be_released_and_replaced(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        registry = worker._region_instance_registry
+        registry.record_data_plane_failure(registry.worker_scope, region.region_id, RuntimeError("endpoint"))
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert registry._instances == {}
+        _assert_exact_runtime_error(
+            lambda: region.descriptor_scalars(),
+            _released_worker_owned_message(region.region_id),
+        )
+        replacement = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        assert replacement._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(replacement._instance) in registry._instances
+        assert fake_c_worker.release_calls == [(0, 1)]
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_releasing_a_run_owned_region_is_refused(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        _resources, region = _run_owned_region(worker, monkeypatch)
+        _assert_exact_runtime_error(
+            lambda: worker._release_owned_worker_chip_region(region),
+            _not_worker_owned_release_message(region.region_id, "LIVE"),
+        )
+        assert fake_c_worker.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_free_then_release_still_returns_the_backend(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        region.free()
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_release_is_refused_while_the_worker_is_unreclaimable(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._record_unreclaimable("ordered cleanup already failed", RuntimeError("x"))
+        _assert_exact_runtime_error(
+            lambda: worker._release_owned_worker_chip_region(region),
+            _unreclaimable_release_message(),
+        )
+        assert fake_c_worker.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_failed_release_is_reraised_and_never_retried(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    dispatches: list[object] = []
+
+    class _CleanupIncomplete:
+        status = ProviderReleaseStatus.CLEANUP_INCOMPLETE
+
+    def _incomplete_release(*, session_instance_id, transaction_id, provider_path):
+        del session_instance_id, transaction_id, provider_path
+        dispatches.append(object())
+        return _CleanupIncomplete()
+
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._dispatch_delegated_release = _incomplete_release
+        with pytest.raises(RuntimeError) as first:
+            worker._release_owned_worker_chip_region(region)
+        assert len(dispatches) == 1
+        assert worker._ordered_cleanup_error is not None
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSE_FAILED
+        _assert_exact_runtime_error(
+            lambda: region.descriptor_scalars(),
+            _reclaim_failed_worker_owned_message(region.region_id),
+        )
+        with pytest.raises(RuntimeError) as second:
+            worker._release_owned_worker_chip_region(region)
+        assert second.value is first.value
+        assert len(dispatches) == 1
+        worker._sweep_region_instances()
+        worker._close_worker_chip_orch_comm()
+        assert len(dispatches) == 1
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_region_reclaimed_by_close_says_so(monkeypatch):
+    """White-box check of the close sweep.
+
+    ``Worker.close()`` is not called. The test runs ``_close_worker_chip_orch_comm``,
+    the orchestration-mapping step the close journal executes, which reclaims a
+    region that was never released explicitly.
+    """
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker._close_worker_chip_orch_comm()
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+        _assert_exact_runtime_error(
+            lambda: region.descriptor_scalars(),
+            _closed_worker_owned_message(region.region_id),
+        )
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_release_after_worker_close_does_not_call_the_region_run_owned(monkeypatch):
+    """A worker-owned region reclaimed by Worker.close() stays worker-owned.
+
+    The release entry is refused because the Worker is no longer READY.
+    """
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    try:
+        region = _owned_region(worker, monkeypatch)
+        worker.close()
+        assert worker._lifecycle is worker_module._Lifecycle.CLOSED
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert worker._region_instance_registry._instances == {}
+        refused = "Worker._release_owned_worker_chip_region: requires an initialized (READY) worker"
+        message = _assert_exact_runtime_error(
+            lambda: worker._release_owned_worker_chip_region(region),
+            refused,
+        )
+        assert message != _not_worker_owned_release_message(region.region_id, "CLOSED")
+        assert "is not worker-owned" not in message
+        assert fake_c_worker.release_calls == [(0, 1)]
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            shm.close()
+            shm.unlink()
+
+
+def _empty_orch(_orch_handle, _args, _cfg):
+    return None
+
+
+def _print_owned_release_count(platform: str, step: str, count: int) -> None:
+    print(f"worker-owned release platform={platform} step={step} count={count}", flush=True)
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_worker_owned_region_releases_between_runs(platform):
+    """A region released between runs is reclaimed once, and close leaves that count."""
+    _sim_runtime_or_skip(platform)
+
+    worker = Worker(
+        level=3,
+        device_ids=[0],
+        platform=platform,
+        runtime="tensormap_and_ringbuffer",
+        num_sub_workers=0,
+    )
+    worker.init()
+    try:
+        releases = _install_delegated_release_probe(worker)
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        owned_identity = _owned_release_identity(region)
+        registry = worker._region_instance_registry
+        count_after_create = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_create", count_after_create)
+        assert count_after_create == 0
+
+        worker.run(_empty_orch)
+        count_after_first_run = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_first_run", count_after_first_run)
+        assert count_after_first_run == 0
+
+        worker._release_owned_worker_chip_region(region)
+        count_after_release = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_release", count_after_release)
+        assert count_after_release == 1
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert id(region._instance) not in registry._instances
+
+        worker._release_owned_worker_chip_region(region)
+        count_after_second_release = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_second_release", count_after_second_release)
+        assert count_after_second_release == 1
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+
+        worker.run(_empty_orch)
+        count_after_second_run = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_second_run", count_after_second_run)
+        assert count_after_second_run == 1
+        assert worker._lifecycle is worker_module._Lifecycle.READY
+
+        worker.close()
+        count_after_close = len(_releases_for_identity(releases, owned_identity))
+        _print_owned_release_count(platform, "after_close", count_after_close)
+        assert count_after_close == 1
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_sim_worker_owned_region_access_after_release_is_refused(platform):
+    """Host payload access after an explicit release reports that the region was released."""
+    _sim_runtime_or_skip(platform)
+
+    worker = Worker(
+        level=3,
+        device_ids=[0],
+        platform=platform,
+        runtime="tensormap_and_ringbuffer",
+        num_sub_workers=0,
+    )
+    worker.init()
+    try:
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        worker.run(_empty_orch)
+        worker._release_owned_worker_chip_region(region)
+        expected = _released_worker_owned_message(region.region_id)
+        payload = (ctypes.c_uint8 * 8)()
+        with worker._worker_chip_region_host_access():
+            message = _assert_exact_runtime_error(
+                lambda: region.payload_write(0, payload, nbytes=8),
+                expected,
+            )
+        print(
+            f"worker-owned release platform={platform} access_after_release={message!r}",
+            flush=True,
+        )
+        assert message == (
+            f"L3-L2 worker-owned region {region.region_id} has been released; create a new region to continue"
+        )
+    finally:
+        worker.close()
+
+
+def _foreign_worker_release_message(region_id: int) -> str:
+    return (
+        f"Worker._release_owned_worker_chip_region: region {region_id} belongs to another "
+        "Worker; release it on the Worker that created it"
+    )
+
+
+def test_releasing_another_workers_region_is_refused_and_leaves_the_entry_usable(monkeypatch):
+    owner, owner_shm, owner_fake = _make_started_sim_worker()
+    other, other_shm, other_fake = _make_started_sim_worker()
+    try:
+        region = _owned_region(owner, monkeypatch)
+        _assert_exact_runtime_error(
+            lambda: other._release_owned_worker_chip_region(region),
+            _foreign_worker_release_message(region.region_id),
+        )
+        assert region._owned_release_attempted is False
+        assert owner_fake.release_calls == []
+        assert other_fake.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in owner._region_instance_registry._instances
+        owner._release_owned_worker_chip_region(region)
+        assert owner_fake.release_calls == [(0, 1)]
+        assert other_fake.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert owner._region_instance_registry._instances == {}
+    finally:
+        try:
+            _release_started_worker(owner, owner_shm)
+        finally:
+            _release_started_worker(other, other_shm)
+
+
+def test_releasing_another_workers_region_from_the_owners_callback_is_refused(monkeypatch):
+    from simpler.orchestrator import _callback_run
+
+    owner, owner_shm, owner_fake = _make_started_sim_worker()
+    other, other_shm, other_fake = _make_started_sim_worker()
+    try:
+        region = _owned_region(owner, monkeypatch)
+        with _callback_run(1, owner):
+            message = _assert_exact_runtime_error(
+                lambda: other._release_owned_worker_chip_region(region),
+                _foreign_worker_release_message(region.region_id),
+            )
+        assert message != _callback_release_message(region.region_id, "LIVE")
+        assert region._owned_release_attempted is False
+        assert owner_fake.release_calls == []
+        assert other_fake.release_calls == []
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in owner._region_instance_registry._instances
+    finally:
+        try:
+            _release_started_worker(owner, owner_shm)
+        finally:
+            _release_started_worker(other, other_shm)

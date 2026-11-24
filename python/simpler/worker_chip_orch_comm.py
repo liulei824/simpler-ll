@@ -102,6 +102,8 @@ class WorkerChipOrchRegion:
         self._worker_id = int(instance.worker_id)
         self._descriptor = desc
         self._released = False
+        self._worker_owned = owner._region_instance_registry.is_worker_owned(instance)
+        self._owned_release_attempted = False
 
     @property
     def descriptor(self) -> WorkerChipOrchRegionDesc:
@@ -159,6 +161,8 @@ class WorkerChipOrchRegion:
 
     def _ensure_live(self) -> None:
         if self.expired:
+            if self._worker_owned:
+                raise RuntimeError(self._unusable_worker_owned_message())
             raise RuntimeError(f"L3-L2 region {self.region_id} expired after orchestration run")
         if self._released:
             raise RuntimeError(f"L3-L2 region {self.region_id} has been released")
@@ -166,6 +170,19 @@ class WorkerChipOrchRegion:
             if self._owner._region_instance_registry.is_worker_owned(self._instance):
                 raise RuntimeError(f"L3-L2 worker-owned region {self.region_id} is poisoned")
             raise RuntimeError(f"L3-L2 region {self.region_id} is poisoned")
+
+    def _unusable_worker_owned_message(self) -> str:
+        if self._instance.state is RegionInstanceState.CLOSE_FAILED:
+            return (
+                f"L3-L2 worker-owned region {self.region_id} could not be fully reclaimed; no further work "
+                "is admitted on this Worker, which has to be closed"
+            )
+        if self._owned_release_attempted:
+            return f"L3-L2 worker-owned region {self.region_id} has been released; create a new region to continue"
+        return (
+            f"L3-L2 worker-owned region {self.region_id} was reclaimed when this Worker closed; "
+            "create a new region on a new Worker"
+        )
 
     def _direct_counter_notify(self, offset: int, value: int, op: NotifyOp) -> None:
         try:

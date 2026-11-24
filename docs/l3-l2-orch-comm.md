@@ -321,10 +321,11 @@ All waits must use finite timeouts. Unbounded waits hide protocol deadlocks.
 
 ## 6. Lifetime Model
 
-**Leaving a region that belongs to the Worker without `Worker.close()` leaks
-it.** `Worker.close()` is what reclaims that region. On an abnormal process
-exit, the chip child's `provider_region_store.sweep()` is the last line of
-defense, not a substitute for `close()`.
+**Leaving a region that belongs to the Worker with neither a successful
+explicit release nor `Worker.close()` leaks it.** `Worker.close()` is the
+fallback and still reclaims a region that was never explicitly released. On an
+abnormal process exit, the chip child's `provider_region_store.sweep()` is
+the last line of defense, not a substitute for `close()`.
 
 A region has one of two lifetimes, depending on which call created it.
 
@@ -342,9 +343,13 @@ orchestration callback. A call while a run is in flight, and a call from
 inside an orchestration callback, are both refused.
 
 The handle has three important user-visible states. A live handle allows
-payload, counter, descriptor, and `free` operations. A released handle has seen
-`free()` and rejects further payload, counter, or descriptor use. A poisoned
-handle means progress is no longer trusted; only cleanup remains valid.
+payload, counter, descriptor, and `free` operations. `free()` marks the handle
+released and rejects further payload, counter, or descriptor use. The region
+stays in place until `Worker.close()` or a successful explicit release. After
+the explicit release, the region is reclaimed, and a later access fails with
+`L3-L2 worker-owned region <id> has been released; create a new region to continue`.
+A poisoned handle means progress is no longer trusted; only cleanup remains
+valid.
 
 Physical GM release is deferred until submitted L2 work that may hold the
 descriptor has drained. This allows a region handle to become released in L3
@@ -356,8 +361,9 @@ running out of budget is the outcome, or the earlier error when the drain
 already failed for another reason. Either way the worker stays closed and a
 later `close()` retries the drain.
 
-Two uses of a Worker-owned region are supported under the constraints below.
-Releasing it anywhere other than `Worker.close()` is not.
+Three uses of a Worker-owned region are supported under the constraints below.
+Release uses the internal entry `Worker._release_owned_worker_chip_region`.
+That entry is not a public API.
 
 - Host access between runs goes through
   `Worker._worker_chip_region_host_access`. Inside that block the calling
@@ -374,9 +380,27 @@ Releasing it anywhere other than `Worker.close()` is not.
   - An endpoint error that carries this region id is routed as described in
     Error Handling.
 
-- Releasing the region anywhere other than `Worker.close()` is currently not
-  supported. There is no such entry. `free()` marks the handle released and
-  leaves the region in place until `Worker.close()`.
+- Releasing the region uses that internal entry. The release is accepted only
+  when no run is in flight and only from outside an orchestration callback.
+  Before that release has been attempted, a call while a run is in flight is
+  refused, and a call from inside an orchestration callback is refused.
+  Neither refusal releases the region. A region that belongs to a run is
+  refused; that run's fence reclaims it. A region that is never passed to
+  that entry is still reclaimed by `Worker.close()`. `free()` still only
+  marks the handle released and leaves the region in place until
+  `Worker.close()` or this release.
+
+  A region has one release. When the same thread calls again only after the
+  previous call has returned, the delegated release happens at most once.
+  After a successful release, another call returns and does nothing, and
+  `Worker.close()` does not release the region again. A failed release is
+  final. It is not retried, and there is no second chance: another call
+  re-raises that same error and does not release again. The Worker then
+  admits no further work and has to be closed. A later access fails with
+  `L3-L2 worker-owned region <id> could not be fully reclaimed; no further work is admitted on this Worker, which has to be closed`.
+
+  Concurrent release of the same region is not supported. Overlapping calls
+  have no defined behavior.
 
 Concurrent creation is not supported. Registry tracking takes no lock, so two
 overlapping creates have no defined result.
@@ -453,8 +477,14 @@ refuses further work until `close()`.
 
 Once a Worker-owned region is poisoned, a later access fails with an error
 that names the region id and says the region is worker-owned. Nothing clears
-the poison, so the region cannot be used again. `Worker.close()` reclaims it,
-and a new region has to be created.
+the poison, so the region cannot be used again. While the Worker still
+accepts work, the region can be released between runs through
+`Worker._release_owned_worker_chip_region`, and the same Worker can create a
+new region without being closed. After that release, a later access fails
+with the worker-owned released error in Lifetime Model. `Worker.close()`
+still reclaims a poisoned region that was not released. If the Worker
+already refuses further work, the release is refused, and `Worker.close()`
+is what reclaims the region.
 
 ## 9. Platform Support
 

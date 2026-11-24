@@ -10980,6 +10980,52 @@ class Worker:
                 int(worker_id), int(payload_bytes), int(counter_bytes), worker_owned=True
             )
 
+    def _release_owned_worker_chip_region(self, region) -> None:
+        """Release a region this Worker owns and return its device memory.
+
+        Valid only between runs. A region created by another Worker is refused.
+        A call inside an orchestration callback, or while any run is still in
+        flight, is refused. A region gets one release: once that chance has
+        been spent, this call hands the result to the instance, which returns
+        if the region is already closed and re-raises the recorded error if
+        that release failed.
+        """
+        if region._owner is not self:
+            raise RuntimeError(
+                f"Worker._release_owned_worker_chip_region: region {int(region.region_id)} belongs to another "
+                "Worker; release it on the Worker that created it"
+            )
+        instance = region._instance
+        if region._owned_release_attempted:
+            instance.close()
+            return
+        state = getattr(instance, "_state", None)
+        state_name = "unpublished" if state is None else getattr(state, "name", "unpublished")
+        region_id = int(region.region_id)
+        if not region._worker_owned:
+            raise RuntimeError(
+                f"Worker._release_owned_worker_chip_region: region {region_id} is not worker-owned and "
+                f"{state_name}; a region that belongs to a run is reclaimed by that run's fence"
+            )
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError(
+                f"Worker._release_owned_worker_chip_region: region {region_id} is worker-owned and {state_name}; "
+                "it cannot be released from inside an orchestration callback, where this run's tasks may still "
+                "hold its descriptor; release it between runs"
+            )
+        with (
+            self._operation_lease("_release_owned_worker_chip_region"),
+            self._control_reservation(
+                "Worker._release_owned_worker_chip_region",
+                in_flight_advice=(
+                    f"region {region_id} is worker-owned and {state_name}; wait for the outstanding run "
+                    "handles to finish, then release it between runs"
+                ),
+            ),
+        ):
+            region._owned_release_attempted = True
+            instance.close()
+
     @contextlib.contextmanager
     def _worker_chip_region_host_access(self) -> Iterator[None]:
         """Admit host-side data-plane access to this Worker's regions between runs.
