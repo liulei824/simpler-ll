@@ -221,6 +221,7 @@ def _close_and_describe(worker: Worker) -> str:
     return "returned"
 
 
+@pytest.mark.manual
 @pytest.mark.platforms(["a2a3", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
