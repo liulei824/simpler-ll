@@ -27,10 +27,10 @@ Host 在 orchestration 完成后发布紧凑任务镜像、Graph readonly 计划
 
 1. AIC/AIV 报告物理身份与 run epoch。无效 descriptor 进入失败启动清退。
 2. AICPU 接收完整的 AIC/两 AIV cluster，校验拓扑及实际执行需求，填入每个 worker 的 context。
-3. AICPU 发布 context 地址和 READY。每个 worker acquire 后校验 view、epoch、extent、catalog、prepared layout 和 cluster peers。
-4. Worker 核对冻结目录和实际拓扑；每簇 AIV0 在首轮补给前初始化本簇 SSBUF。
+3. 有 READY CntNotify 时，每个 worker 在上报身份前先读取该寄存器。AICPU 接受本轮全部上报并配置 context 后，由一个线程翻转该值。worker 看到变化后按自己的索引读取 context。连续重放可复用同一寄存器，每轮只翻转一次。未取得寄存器时，AICPU 逐核在 GM 发布地址和 READY。每个 worker acquire 后校验 view、epoch、extent、catalog、prepared layout 和 cluster peers。
+4. Worker 核对冻结目录和实际拓扑；MIX 场景的 AIV0 初始化本簇 SSBUF，经发布屏障后在独立的 INIT CntNotify 中置本簇位。AIC 与 AIV1 观察本簇位并执行接收屏障，再使用 SSBUF。AICPU 在发布 context 之前清零 INIT 字；资源不足时使用已有的 GM INIT 协议。
 5. 各物理 lane 有界地准备首批工作，AIC 和 AIV1 分别报告自己的完成位。
-6. AIV0 完成自己的补给并观察到两个伙伴的完成位后，把本簇三个 worker 计入本轮总数。最后到达的簇发布 `bootstrap_complete`，任何首轮准备失败都走错误路径。
+6. AIV0 完成本簇补给并确认两个伙伴的完成位后，在本次运行专用的 32 位 CntNotify 中置本簇的位。AICPU 在发布 context 前清零，待所有参与簇位置齐后放行。缺少寄存器或簇数超过 32 时沿用 GM 到达计数及 `bootstrap_complete`。首轮准备失败走错误路径。
 7. AICPU 打开唯一 DMB launch gate。该 gate 打开前，已取得 Call 或 READY slot 的核也不能调用 kernel。
 
 READY 是配置发布点。它取代重复的角色标记，不能用零索引表示某个核尚未初始化。
@@ -63,7 +63,9 @@ predicate 在支持的单 block/lane 形状下按依赖顺序求值；false 跳�
 
 ## MIX 与 sync_start
 
-每簇 AIV0 代领 MIX，发布本代 SSBUF 描述符与单调排序边界。活动 lane 收到对应的任务和 block 后准备自己的 Call，确认前驱逻辑完成并服从较早的冲突责任后发布 ARRIVED。活动成员到齐才发布最终 payload 并运行。返回后各活动 lane 发布 FIN；实际记账成员收齐本代成功 FIN，才提交组的物理信用。失败进入错误清退。
+每簇 AIV0 代领 MIX 并发布本代 SSBUF 描述符。活动 lane 先确认 fanin 和本核的早序任务。若任一活动 lane 有更早纯核 sync-start 的排序门槛，成员须发布并观察本代所有活动 lane 的 ARRIVED，随后发布 payload。其余组在本核到达后即可发布 payload。CntNotify 路径由每个成功成员在自己的返回路径发布一个 P。
+
+需要记账回执时（GM 组信用或协议采集），记账成员收齐本代全部活动成员的成功 FIN，完成所需记账并发布 `accounted_generation`。AIV0 观察到本代回执后推进 `armed_generation`，复用 bank。常规无回执路径由 AIV0 在复用或退出时直接检查活动成员的本代 FIN，全部成功即可推进 `armed_generation`。失败 FIN 进入错误清退。
 
 `sync_start` 的每个 block 使用不同执行位置。不可撤销的承诺检查 Host 生成的每 lane 排序阈值和未退休的冲突责任；较早返回的成员可先服务独立工作。实际依赖仍等 TaskDone，描述符复用仍等前代退休。
 
@@ -72,15 +74,15 @@ predicate 在支持的单 block/lane 形状下按依赖顺序求值；false 跳�
 真实执行返回后 seal async registration，并按固定 owner 退休执行责任。
 普通 TICKET_OWNED 记录由 owner 按数据发布合同维护；最后成功返回可复用同次完成贡献证明退休，
 不要求额外的 RETURNED 原子。MIX/cohort 仍按其协作状态与 ACK 合同发布返回。
-compute return 同时减少 canonical gate 的 computation 和 compute debt；async FINISH 清除额外 debt。
-合法零 gate 向消费者证明 DONE；resolved run 汇总可以稍后批量提交。
+GM 完成门在物理贡献时同时扣减 computation 和 compute debt，内联 FINISH 清除最后一个异步门闩。
+后继读取 CntNotify 阈值、独占 SET 通知或 GM 零门判断 DONE。AICPU 在所有终点完成后开始清退。
 trace 和 MIX/group retirement 仍由拥有者完成后，slot 才可复用。
 
 每执行的任务 trace 为 256 B：publication、kernel timing、dispatch/completion、execution identity 四行。
 核内 staged trace 为三个时间戳、共 24 B。没有 completion inbox ID、旧 refill 或未写入的 resolver timing 行。
 有效计时行写回并完成 barrier 后才原子发布 valid；atomic valid 所在行不能被后续 cached 整行回写。
 
-L4 因果诊断统一采用 `hbg-native-protocol`，不按版本号分流。native Graph 额外携带独立的 graph source/node map；
+L4 因果诊断使用 `schema: "hbg-native-protocol"` 和整数 `version: 3`。native Graph 额外携带独立的 graph source/node map；
 共同记录 worker 身份、真实贡献、Call publication、最终 permit 和 trace retirement。
 ready_source 只接受目录发现 0 和 cooperative/group 3，不接受已无生产者的 direct-resolve/refill 事实。
 解析器只接受当前格式；历史 JSON 不能用默认值伪装成一份当前协议证明。

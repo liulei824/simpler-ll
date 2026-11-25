@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from _capture_builder import Capture
 
+from simpler_setup.tools.hbg.kernel_gaps import kernel_gap_events
 from simpler_setup.tools.hbg.phases import SCALAR_PHASES
 from simpler_setup.tools.hbg.scalar_profile import SCALAR_FUNCTIONS, analyze_streams, partition, trace_events
 from simpler_setup.tools.swimlane_converter import _atomic_json, generate_chrome_trace_json, read_perf_data
@@ -55,8 +56,8 @@ def test_long_function_names_and_primitives_survive_filtered_nesting():
         window() | {"start_cycles": 100, "end_cycles": 10_100, "function_min_cycles": 1000},
         record("scalar_execution_token_refill", 200, 8200, 1, task_id=7),
         record("scalar_execution_token_receive", 1000, 5000, 2, task_id=7),
-        record("scalar_prepared_acquire", 2000, 4000, 3, task_id=7),
-        record("scalar_dcci_out", 2500, 2600, 4),
+        record("scalar_prepared_receive", 2000, 4000, 3, task_id=7),
+        record("scalar_dcci_single", 2500, 2600, 4),
         record("scalar_self_order_ready", 6000, 8000, 2, task_id=7),
     ]
     profile = partition(rows, [])
@@ -70,14 +71,75 @@ def test_long_function_names_and_primitives_survive_filtered_nesting():
         if event["ph"] == "X"
     ]
     assert [(event["name"], event["dur"]) for event in events] == [
-        ("scheduler_refill_execution_tokens(t7)", 8.0),
-        ("scheduler_execution_token_receive(t7)", 4.0),
-        ("scheduler_acquire_execution_token(t7)", 2.0),
-        ("DCCI: SINGLE CACHELINE_OUT issue", 0.1),
-        ("scheduler_self_order_ready(t7)", 2.0),
+        ("DISPATCH · refill_execution_tokens(t7)", 8.0),
+        ("DISPATCH · bind_ticketed_execution(t7)", 4.0),
+        ("ENTRY_PREP · receive_payload(t7)", 2.0),
+        ("ENTRY_PREP · DCCI: SINGLE CACHELINE_ALL issue", 0.1),
+        ("ENTRY_PERMIT · self_order_ready(t7)", 2.0),
     ]
     assert [event["args"]["scalar_depth"] for event in events] == [1, 2, 3, 4, 2]
     assert sum(profile["exclusive_cycles"].values()) == 10_000
+
+
+@pytest.mark.parametrize(
+    "caller",
+    ["scalar_mix_claim_for_execution", "scalar_execution_token_refill"],
+)
+def test_ticket_and_primitive_inherit_only_direct_recorded_claim(caller):
+    records = [
+        window() | {"function_min_cycles": 1},
+        record(caller, 12, 50, 1),
+        record("scalar_ordinary_block_claim", 15, 40, 2),
+        record("scalar_atomic_fetch_add", 20, 21, 3),
+        record("scalar_bypass_load", 25, 26, 4),
+    ]
+    rows = {row["kind"]: row for row in partition(records, [])["rows"]}
+    assert rows["scalar_ordinary_block_claim"]["hbg_stage"] == "CLAIM_EXECUTE"
+    assert rows["scalar_atomic_fetch_add"]["hbg_stage"] == "CLAIM_EXECUTE"
+    assert "hbg_stage" not in rows["scalar_bypass_load"]
+
+
+def test_l3_claim_loads_preserve_source_and_exclusive_cycles():
+    from simpler_setup.tools.hbg.scalar_profile import apply_l3_detail_policy  # noqa: PLC0415
+
+    profile = partition(
+        [
+            window() | {"function_min_cycles": 1},
+            record("scalar_prepared_claim", 15, 30, 1),
+            record("scalar_gm_load", 20, 21, 2),
+            record("scalar_gm_load", 36, 39, 2),
+            record("scalar_cnt_notify_load", 42, 45, 2),
+            record("scalar_dcci_out", 50, 51, 1),
+            record("scalar_dsb_all", 54, 57, 1),
+        ],
+        [],
+    )
+    apply_l3_detail_policy(profile)
+    loads = [(r["kind"], r["start_cycles"], r["hbg_stage"]) for r in profile["rows"] if "load" in r["kind"]]
+    assert loads == [
+        ("scalar_gm_load", 20, "CLAIM_EXECUTE"),
+        ("scalar_gm_load", 36, "CLAIM_EXECUTE"),
+        ("scalar_cnt_notify_load", 42, "CLAIM_EXECUTE"),
+    ]
+    segments = {row["start_cycles"]: row for row in profile["exclusive"]}
+    for kind, begin, stage in loads:
+        assert (segments[begin]["kind"], segments[begin]["hbg_stage"]) == (kind, stage)
+    assert profile["exclusive_cycles"]["scalar_gm_load"] == 4
+    assert profile["exclusive_cycles"]["scalar_cnt_notify_load"] == 3
+    assert profile["exclusive_cycles"]["scalar_unattributed"] == 66
+    assert "scalar_dcci_out" not in profile["exclusive_cycles"]
+    assert profile["exclusive_cycles"]["scalar_dsb_all"] == 3
+    assert sum(profile["exclusive_cycles"].values()) == 90
+
+
+def test_hbg_l3_requires_a_source_tag_even_inside_a_claim():
+    from simpler_setup.tools.hbg.scalar_profile import apply_l3_detail_policy  # noqa: PLC0415
+
+    profile = partition(
+        [window(), record("scalar_prepared_claim", 15, 30, 1), record("scalar_bypass_load", 20, 21, 2)], []
+    )
+    with pytest.raises(ValueError, match="L3.*load source"):
+        apply_l3_detail_policy(profile)
 
 
 def test_nested_intervals_conserve_time_without_counting_parents_twice():
@@ -139,6 +201,32 @@ def test_kernel_join_is_scoped_to_worker_and_run():
     assert "exclusive_cycles" not in partial
 
 
+def test_kernel_gap_clips_idle_but_charges_overlapping_scalar_work_once(tmp_path):
+    capture = Capture(runtime="host_build_graph", level=3, clock_freq_hz=1_000_000)
+    capture.task(task_id=7, start=20, end=30).task(task_id=8, start=70, end=80, receive_to_start=5)
+    capture.aicore_sched_phase(
+        phase="scalar_window",
+        start=10,
+        end=90,
+        metrics={"scalar_depth": 0, "scalar_calls": 1, "function_min_cycles": 0},
+    )
+    capture.aicore_sched_phase(
+        phase="scalar_fill_own_slots", start=35, end=55, metrics={"scalar_depth": 1, "scalar_calls": 1}
+    )
+    capture.aicore_sched_phase(phase="idle", start=28, end=42)
+    capture.aicore_sched_phase(phase="idle", start=40, end=46)
+    source = tmp_path / "raw.json"
+    source.write_text(json.dumps(capture.build()))
+    data = read_perf_data(source)
+    events = kernel_gap_events(data["scalar_profiles"], data["scheduler_streams"], data["tasks"], {})
+    gap, idle = [event for event in events if event["ph"] == "X"]
+    assert gap["name"] == "KERNEL GAP · t7 → t8"
+    assert gap["dur"] == 40
+    assert gap["args"]["exclusive_us"] == {"DISPATCH": 20, "UNATTRIBUTED": 20}
+    assert idle["ts"] == gap["ts"]
+    assert gap["args"]["no_progress_us"] == idle["dur"] == 16
+
+
 @pytest.mark.parametrize("level", [3, 4])
 def test_common_converter_draws_one_typed_scalar_hierarchy(tmp_path, level):
     capture = Capture(runtime="host_build_graph", level=level, clock_freq_hz=1_000_000).task(
@@ -185,14 +273,48 @@ def test_common_converter_draws_one_typed_scalar_hierarchy(tmp_path, level):
     )
     detail = [e for e in events if e["ph"] == "X" and e["pid"] == 2]
     assert {e["tid"] for e in detail} == {30000}
-    assert all("cat" not in e and "args" not in e for e in detail)
+    assert all(e["name"].startswith(e["cat"] + " · ") and "cname" in e for e in detail)
+    (kernel,) = (e for e in detail if e["cat"] == "EXECUTE")
+    (worker,) = (e for e in events if e["ph"] == "X" and e["pid"] == 4)
+    assert kernel["name"] == f"EXECUTE · {worker['name']}"
+    assert kernel["args"]["reg_task_id"] == 7
     assert json.loads(output.read_text())["metadata"]["scalar_detail_display"]["all_events_retained"]
     by_name = {e["name"]: e for e in detail}
     assert "idle" not in by_name
-    parent, child = by_name["scheduler_fill_own_slots"], by_name["atomicCAS: return ready"]
+    parent, child = by_name["DISPATCH · find_local_execution"], by_name["MEM · atomicCAS: return ready"]
     assert parent["ts"] <= child["ts"] < child["ts"] + child["dur"] <= parent["ts"] + parent["dur"]
     assert "window" not in by_name
     assert data["scalar_profiles"][0]["window_cycles"] == 90
+
+
+def test_kernel_labels_follow_worker_registration_and_epoch():
+    windows = [window(), {**window(), "run_epoch": 2}]
+    metadata = [
+        {
+            "producer": "aicore",
+            "worker_id": 2,
+            "scheduler_id": 2,
+            "capture": {"committed": 2, "dropped": 0, "truncated": False},
+        },
+        {
+            "producer": "aicore",
+            "worker_id": 3,
+            "scheduler_id": 3,
+            "capture": {"committed": 1, "dropped": 0, "truncated": False},
+        },
+    ]
+    tasks = [[2, 7, 4, 40, 50, 0, 1], [2, 7, 4, 40, 50, 0, 2], [3, 7, 4, 40, 50, 0, 1]]
+    profiles = analyze_streams([windows, [window()]], metadata, tasks)
+    for profile in profiles:
+        for row in profile["rows"]:
+            row.update(start_time_us=row["start_cycles"], end_time_us=row["end_cycles"])
+    labels = {(1, 2, 4): "q_aic(t7) [b0]", (2, 2, 4): "q_aic(t7) [b1]", (1, 3, 4): "q_aiv(t7) [b0]"}
+    events = trace_events(profiles, pid=2, tid_base=30000, display=str, kernel_labels=labels)
+    assert [(e["tid"], e["args"]["run_epoch"], e["name"]) for e in events if e["ph"] == "X"] == [
+        (30020, 1, "EXECUTE · q_aic(t7) [b0]"),
+        (30020, 2, "EXECUTE · q_aic(t7) [b1]"),
+        (30030, 1, "EXECUTE · q_aiv(t7) [b0]"),
+    ]
 
 
 def test_predicated_skip_is_not_counted_as_kernel_execution():
@@ -212,22 +334,28 @@ def test_predicated_skip_is_not_counted_as_kernel_execution():
 @pytest.mark.parametrize(
     ("phase", "function"),
     [
-        ("scalar_advance_mix_floor", "scheduler_advance_mix_floor"),
-        ("scalar_self_order_ready", "scheduler_self_order_ready"),
-        ("scalar_mix_lane_order_ready", "scheduler_mix_lane_order_ready"),
-        ("scalar_execution_token_refill", "scheduler_refill_execution_tokens"),
-        ("scalar_prepared_acquire", "scheduler_acquire_execution_token"),
-        ("scalar_prepared_claim", "scheduler_claim_execution_token"),
-        ("scalar_counter_accounting", "scheduler_service_counter_accounting"),
-        ("scalar_cluster_mix_service", "scheduler_cluster_mix_service"),
-        ("scalar_group_acquire", "scheduler_acquire_group_lane"),
-        ("scalar_execution_continuation", "scheduler_try_execution_continuation"),
-        ("scalar_execution_token_fanin", "scheduler_execution_token_observe_fanin"),
-        ("scalar_dispatch_metadata", "scheduler_load_dispatch_metadata"),
-        ("scalar_dispatch_publish", "scheduler_publish_dispatch_slot"),
-        ("scalar_trace_finish", "SchedulerScalarTrace::finish"),
-        ("scalar_trace_finish_clean", "SchedulerScalarTrace::finish: DCCI issue"),
-        ("scalar_trace_finish_barrier", "SchedulerScalarTrace::finish: DSB"),
+        ("scalar_advance_mix_floor", "MIX_SYNC · advance_mix_floor"),
+        ("scalar_self_order_ready", "ENTRY_PERMIT · self_order_ready"),
+        ("scalar_mix_lane_order_ready", "ENTRY_PERMIT · mix_lane_order_ready"),
+        ("scalar_execution_token_refill", "DISPATCH · refill_execution_tokens"),
+        ("scalar_prepared_receive", "ENTRY_PREP · receive_payload"),
+        ("scalar_mix_claim_for_execution", "CLAIM_EXECUTE · claim_for_execute"),
+        ("scalar_mix_notify_members", "DISPATCH · notify_mix_members"),
+        ("scalar_prepared_claim", "CLAIM_EXECUTE · claim_for_execution"),
+        ("scalar_select_owned_execution", "SELECT · select_owned_execution"),
+        ("scalar_can_enter_execution", "ENTRY_PERMIT · validate_selected_entry"),
+        ("scalar_retire_execution", "RETIRE · retire_execution"),
+        ("scalar_subtask_contribute", "FANOUT_PUBLISH · publish_fanout"),
+        ("scalar_counter_accounting", "CONTROL · snapshot_counter_completions"),
+        ("scalar_cluster_mix_service", "DISPATCH · cluster_mix_service"),
+        ("scalar_group_acquire", "DISPATCH · acquire_group_lane"),
+        ("scalar_execution_continuation", "DISPATCH · continue_same_task"),
+        ("scalar_execution_token_fanin", "FANIN_WAIT · poll_fanin"),
+        ("scalar_dispatch_metadata", "DISPATCH · load_dispatch_metadata"),
+        ("scalar_dispatch_publish", "DISPATCH · publish_dispatch_slot"),
+        ("scalar_trace_finish", "TRACE · SchedulerScalarTrace::finish"),
+        ("scalar_trace_finish_barrier", "TRACE · SchedulerScalarTrace::finish: DSB"),
+        ("scalar_trace_finish_clean", "TRACE · SchedulerScalarTrace::finish: DCCI issue"),
     ],
 )
 def test_fill_detail_roundtrips_nested_function_names_and_task_identity(tmp_path, phase, function):
@@ -257,7 +385,6 @@ def test_fill_detail_roundtrips_nested_function_names_and_task_identity(tmp_path
     data = read_perf_data(raw)
     profile = data["scalar_profiles"][0]
     assert profile["complete"]
-    assert profile["exclusive_cycles"][phase] == 5
     assert sum(profile["exclusive_cycles"].values()) == 90
     output = tmp_path / "trace.json"
     generate_chrome_trace_json(
@@ -269,7 +396,13 @@ def test_fill_detail_roundtrips_nested_function_names_and_task_identity(tmp_path
         scalar_profiles=data["scalar_profiles"],
     )
     details = [e for e in json.loads(output.read_text())["traceEvents"] if e["ph"] == "X" and e["pid"] == 2]
-    parent = next(e for e in details if e["name"] == "scheduler_service_groups")
+    if function.startswith(("TRACE ·", "CONTROL ·")):
+        assert phase not in profile["exclusive_cycles"]
+        assert all(row["kind"] != phase for row in profile["rows"])
+        assert all(not e["name"].startswith(("TRACE ·", "CONTROL ·")) for e in details)
+        return
+    assert profile["exclusive_cycles"][phase] == 5
+    parent = next(e for e in details if e["name"] == "DISPATCH · progress_mix_groups")
     child = next(e for e in details if e["name"].startswith(function + "("))
     assert child["name"] == f"{function}(t7)"
     assert next(row for row in profile["rows"] if row["kind"] == phase)["task_id"] == 7

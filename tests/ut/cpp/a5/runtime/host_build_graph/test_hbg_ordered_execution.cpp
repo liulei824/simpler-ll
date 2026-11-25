@@ -137,7 +137,7 @@ struct OrderedFixture {
     }
     bool fill(uint32_t worker, uint64_t profiling = 0) {
         bool failed = false;
-        scheduler_fill_own_slots(graph.graph(), base(), locals[worker], run(), profiling, &failed);
+        scheduler_find_local_execution(graph.graph(), base(), locals[worker], run(), profiling, &failed);
         return !failed;
     }
     bool fill_until_ready(uint32_t worker, uint64_t profiling = 0) {
@@ -153,7 +153,7 @@ struct OrderedFixture {
         const auto &pool = *scheduler_state_at<SchedulerTaskCatalogHeader>(base(), local->config.task_catalog_offset);
         const auto catalog = scheduler_task_catalog(base(), pool, local->config.self_core_type);
         for (uint64_t index = 0; index < catalog.count; ++index) {
-            if (catalog.refs[index] != static_cast<int64_t>(task)) continue;
+            if (catalog.entries[index].ref != static_cast<int64_t>(task)) continue;
             for (uint64_t visit = 0; visit <= catalog.count; ++visit) {
                 bool progress = false;
                 if (!scheduler_refill_execution_tokens(graph.graph(), base(), local, run(), profiling, &progress))
@@ -188,7 +188,7 @@ struct OrderedFixture {
         uint32_t selected = UINT32_MAX;
         bool failed = false;
         for (uint64_t n = 0; n <= graph.graph().task_count; ++n) {
-            scheduler_fill_own_slots(graph.graph(), base(), locals[worker], run(), 0, &failed, &selected);
+            scheduler_find_local_execution(graph.graph(), base(), locals[worker], run(), 0, &failed, &selected);
             if (failed || selected != UINT32_MAX) break;
         }
         return !failed && selected == index;
@@ -198,13 +198,12 @@ struct OrderedFixture {
         uint32_t slot = UINT32_MAX;
         if (!hbg_test_find_eligible(local, &slot)) return false;
         bool permit = false;
-        if (!scheduler_can_enter_execution(graph.graph(), base(), local, run(), slot, &permit) || !permit) return false;
+        if (!hbg_test_check_ready_order(graph.graph(), base(), local, run(), slot, &permit) || !permit) return false;
         if (!hbg_test_begin_execution(local, slot)) return false;
         const auto index = local->execution_at(slot).prepared.execution_index;
         auto *call = scheduler_prepared_call_at(base(), local->config.prepared, index);
         auto *binding = scheduler_execution_binding_at(base(), local->config.prepared, index);
-        const uint64_t function =
-            local->execution_at(slot).predicate == SchedulerPredicateState::FAIL ? 0 : call->function_bin_addr;
+        const uint64_t function = local->execution_at(slot).skip_kernel ? 0 : call->function_bin_addr;
         *execution = {
             local->execution_at(slot).task_ref,
             static_cast<uint32_t>(binding->local_context.block_idx),
@@ -218,7 +217,7 @@ struct OrderedFixture {
     }
     bool complete(const OrderedExecution &execution) {
         auto *local = locals[execution.worker];
-        return scheduler_complete_own_slot(graph.graph(), base(), local, run(), execution.slot, 0);
+        return scheduler_complete_lane_execution(graph.graph(), base(), local, run(), execution.slot, 0);
     }
     scheduler_test::FixtureStorage storage;
     scheduler_test::GraphBuffer graph;
@@ -244,7 +243,7 @@ class HbgOrderedSharedOrdinaryWork : public ::testing::TestWithParam<LaneMask> {
 class HbgOrderedWithoutSsbuf : public ::testing::TestWithParam<LaneMask> {};
 class HbgOrdinaryTokenProbe : public ::testing::TestWithParam<std::tuple<LaneMask, LaneMask>> {};
 
-TEST(HbgOrderedControl, NotifyBeforeAccountingStillCountsExactlyOnceAndRejectsInvalidGate) {
+TEST(HbgOrderedControl, DedicatedNotifyCompletesWithoutGmAccountingAndRejectsInvalidGate) {
     using scheduler_test::gm_mix::GmMixFixture;
     using scheduler_test::gm_mix::GmShape;
     for (bool invalid : {false, true}) {
@@ -252,22 +251,26 @@ TEST(HbgOrderedControl, NotifyBeforeAccountingStillCountsExactlyOnceAndRejectsIn
         shape.inline_task = true;
         GmMixFixture fixture({shape}, false, 1);
         uint32_t notification = 0;
-        scheduler_state_at<uint64_t>(fixture.base(), fixture.storage.layout.done_notifications_offset)[0] =
-            reinterpret_cast<uint64_t>(&notification);
+        for (auto *local : fixture.locals)
+            local->config.completion_counters_offset = fixture.storage.layout.completion_counters_offset;
+        scheduler_state_at<SchedulerTaskCompletionCounter>(
+            fixture.base(), fixture.storage.layout.completion_counters_offset
+        )[0] = scheduler_set_completion_source(reinterpret_cast<uint64_t>(&notification));
         if (invalid) fixture.control(0)->completion_state = UINT64_MAX;
         bool progress = false;
-        const bool succeeded = scheduler_service_controls(
+        const bool succeeded = scheduler_progress_graph_controls(
             fixture.graph.graph(), fixture.base(), fixture.locals[0], fixture.run(), 0, &progress
         );
         EXPECT_EQ(succeeded, !invalid);
         EXPECT_EQ(notification, invalid ? 0u : 1u);
-        EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), invalid ? 0u : 1u);
+        EXPECT_EQ(fixture.storage.completed_gm_records(), 0u);
         if (invalid) continue;
-        ASSERT_TRUE(scheduler_service_controls(
+        ASSERT_TRUE(scheduler_progress_graph_controls(
             fixture.graph.graph(), fixture.base(), fixture.locals[1], fixture.run(), 0, &progress
         ));
-        EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 1u);
-        EXPECT_TRUE(scheduler_completion_done(fixture.control(0)->completion_state));
+        EXPECT_FALSE(progress);
+        EXPECT_EQ(notification, 1u);
+        EXPECT_EQ(fixture.control(0)->completion_state, scheduler_completion_initial_state(1));
     }
 }
 
@@ -286,8 +289,11 @@ TEST(HbgOrderedControl, ConfirmedFaninPrefixSurvivesProofCacheCollisionAndOtherS
     fixture.control(0)->completion_state = scheduler_completion_completed_state(1);
     fixture.control(3)->completion_state = scheduler_completion_completed_state(1);
     fixture.control(16)->completion_state = scheduler_completion_completed_state(1);
+    const auto seeded = fixture.storage.completed_gm_records();
     bool progress = false;
-    ASSERT_TRUE(scheduler_service_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress));
+    ASSERT_TRUE(
+        scheduler_progress_graph_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
+    );
     EXPECT_FALSE(progress);
     ASSERT_EQ(scheduler_cached_task_proof(local, 0), SchedulerTaskProof::DONE);
     ASSERT_EQ(scheduler_observe_cached_completion(fixture.base(), local, 16), SchedulerCompletionObservation::DONE);
@@ -306,9 +312,9 @@ TEST(HbgOrderedControl, ConfirmedFaninPrefixSurvivesProofCacheCollisionAndOtherS
         for (uint32_t poll = 0; poll < 9; ++poll) {
             // Task 16's already confirmed DONE collides with task 0's cache entry.
             scheduler_remember_task_proof(local, 16, SchedulerTaskProof::DONE);
-            ASSERT_TRUE(
-                scheduler_service_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
-            );
+            ASSERT_TRUE(scheduler_progress_graph_controls(
+                fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress
+            ));
             EXPECT_FALSE(progress);
         }
     }
@@ -327,14 +333,14 @@ TEST(HbgOrderedControl, ConfirmedFaninPrefixSurvivesProofCacheCollisionAndOtherS
     trace.buffer = nullptr;
     EXPECT_EQ(local->control_peer_cursor, cursor + 9 * SCHEDULER_CONTROL_NODE_BUDGET);
     EXPECT_FALSE(scheduler_completion_done(fixture.control(2)->completion_state));
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 0u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), seeded);
     fixture.control(1)->completion_state = scheduler_completion_completed_state(1);
     for (uint32_t slice = 0; slice < 3; ++slice)
         ASSERT_TRUE(
-            scheduler_service_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
+            scheduler_progress_graph_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
         );
     EXPECT_TRUE(scheduler_completion_done(fixture.control(2)->completion_state));
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 1u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), seeded + 2);
     EXPECT_EQ(fixture.run()->scheduler_error, 0u);
 }
 
@@ -357,12 +363,15 @@ TEST(HbgOrderedControl, InterleavedControlsKeepPrefixesAndCollisionsOnlyForgetPr
     fixture.control(0)->completion_state = scheduler_completion_completed_state(1);
     fixture.control(16)->completion_state = scheduler_completion_completed_state(1);
     auto *local = fixture.locals[0];
+    const auto seeded = fixture.storage.completed_gm_records();
     bool progress = false;
-    ASSERT_TRUE(scheduler_service_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress));
+    ASSERT_TRUE(
+        scheduler_progress_graph_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
+    );
     EXPECT_TRUE(progress);
     EXPECT_EQ(local->control_peer_cursor, SCHEDULER_CONTROL_NODE_BUDGET);
     EXPECT_TRUE(scheduler_completion_done(fixture.control(5)->completion_state));
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 1u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), seeded + 1);
     ASSERT_EQ(scheduler_observe_cached_completion(fixture.base(), local, 16), SchedulerCompletionObservation::DONE);
 
     auto buffer = std::make_unique<SchedulerActivityBuffer>();
@@ -376,9 +385,9 @@ TEST(HbgOrderedControl, InterleavedControlsKeepPrefixesAndCollisionsOnlyForgetPr
         binding.attach(&trace);
         for (uint32_t poll = 0; poll < 9; ++poll) {
             scheduler_remember_task_proof(local, 16, SchedulerTaskProof::DONE);
-            ASSERT_TRUE(
-                scheduler_service_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
-            );
+            ASSERT_TRUE(scheduler_progress_graph_controls(
+                fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress
+            ));
             EXPECT_FALSE(progress);
         }
     }
@@ -398,32 +407,31 @@ TEST(HbgOrderedControl, InterleavedControlsKeepPrefixesAndCollisionsOnlyForgetPr
     EXPECT_EQ(local->control_peer_cursor, 10 * SCHEDULER_CONTROL_NODE_BUDGET);
     for (uint32_t task : {2u, 3u, 18u})
         EXPECT_FALSE(scheduler_completion_done(fixture.control(task)->completion_state));
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 1u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), seeded + 1);
 
     // Task 18 hashes with task 2; only its own predecessor can complete it.
     fixture.control(17)->completion_state = scheduler_completion_completed_state(1);
     for (uint32_t slice = 0; slice < 3; ++slice)
         ASSERT_TRUE(
-            scheduler_service_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
+            scheduler_progress_graph_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
         );
     EXPECT_TRUE(scheduler_completion_done(fixture.control(18)->completion_state));
     EXPECT_FALSE(scheduler_completion_done(fixture.control(2)->completion_state));
     EXPECT_FALSE(scheduler_completion_done(fixture.control(3)->completion_state));
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 2u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), seeded + 3);
     fixture.control(1)->completion_state = scheduler_completion_completed_state(1);
     for (uint32_t slice = 0; slice < 3; ++slice)
         ASSERT_TRUE(
-            scheduler_service_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
+            scheduler_progress_graph_controls(fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress)
         );
     EXPECT_TRUE(scheduler_completion_done(fixture.control(2)->completion_state));
     EXPECT_TRUE(scheduler_completion_done(fixture.control(3)->completion_state));
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 4u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), seeded + 6);
     EXPECT_EQ(fixture.run()->scheduler_error, 0u);
 }
 
 TEST(HbgOrderedScalarDetail, NonAdmissionFillExposesClaimReceiveAndDirectTransfer) {
     OrderedFixture fixture({{1, LaneMask::aic()}});
-    ASSERT_TRUE(fixture.prepare());
     ASSERT_TRUE(fixture.prepare());
     auto buffer = std::make_unique<SchedulerActivityBuffer>();
     auto records = std::make_unique<SchedulerScalarStorageSlot[]>(2 * SCHEDULER_SCALAR_RECORD_CAPACITY);
@@ -431,7 +439,14 @@ TEST(HbgOrderedScalarDetail, NonAdmissionFillExposesClaimReceiveAndDirectTransfe
     trace.buffer = buffer.get();
     trace.records = records.get();
     trace.window_start = scheduler_cycles();
-    ASSERT_TRUE(fixture.fill(0));
+    {
+        SchedulerScalarBinding binding;
+        binding.attach(&trace);
+        ASSERT_TRUE(fixture.fill(0));
+        // The first fill claims the empty slot. The next selector pass progresses the owned slot.
+        ASSERT_NE(hbg_test_eligible_mask(fixture.locals[0]), 0u);
+        ASSERT_TRUE(fixture.fill(0));
+    }
     EXPECT_NE(hbg_test_eligible_mask(fixture.locals[0]), 0u);
     EXPECT_EQ(trace.depth, 0u);
     trace.finish(scheduler_cycles());
@@ -440,10 +455,10 @@ TEST(HbgOrderedScalarDetail, NonAdmissionFillExposesClaimReceiveAndDirectTransfe
     for (uint32_t i = 0; i < trace.committed; ++i)
         names.emplace_back(sched_phase_kind_name(static_cast<SchedPhaseKind>(decoded[i].kind & 0xffffU)));
     for (const char *name :
-         {"scalar_fill_own_slots", "scalar_execution_token_refill", "scalar_execution_token_receive",
-          "scalar_execution_token_progress", "scalar_fanin_observe", "scalar_dispatch_metadata",
-          "scalar_execution_token_select", "scalar_cache_publish"})
+         {"scalar_fill_own_slots", "scalar_execution_token_refill", "scalar_dispatch_publish", "scalar_prepared_claim",
+          "scalar_execution_token_progress", "scalar_dispatch_metadata", "scalar_select_owned_execution"})
         EXPECT_NE(std::find(names.begin(), names.end(), name), names.end()) << name;
+    EXPECT_EQ(std::find(names.begin(), names.end(), "scalar_fanin_observe"), names.end());
     EXPECT_EQ(std::find(names.begin(), names.end(), "scalar_ordered_fill"), names.end());
     EXPECT_EQ(buffer->scalar_dropped, 0u);
 }
@@ -471,15 +486,13 @@ TEST(HbgOrderedScalarDetail, CompletionWriterReusesItsOwnDoneProofForDependencie
         trace.records = records.get();
         trace.window_start = scheduler_cycles();
         uint32_t prefix = 0;
-        bool ready = false;
         {
             SchedulerScalarBinding binding;
             binding.attach(&trace);
             ASSERT_TRUE(scheduler_observe_fanin_prefix(
-                fixture.graph.graph(), fixture.base(), local, fixture.run(), 1, fanin, prefix, &ready
+                fixture.graph.graph(), fixture.base(), local, fixture.run(), 1, fanin, prefix
             ));
         }
-        EXPECT_TRUE(ready);
         EXPECT_EQ(prefix, 1u);
         trace.finish(scheduler_cycles());
         const auto rows = scalar_rows(trace);
@@ -506,7 +519,7 @@ TEST_P(HbgOrderedFirstReady, FirstBlockIsExecutableWithoutClaimingOrPublishingAS
     EXPECT_EQ(fixture.control(0)->next_block, 0u);
     EXPECT_EQ(fixture.control(0)->claim_sectors[worker & 3].next, 1u);
     EXPECT_EQ(hbg_test_eligible_mask(fixture.locals[worker]), 1u);
-    EXPECT_EQ(fixture.locals[worker]->execution_at(1).state, SchedulerDispatchSlotState::FREE);
+    EXPECT_EQ(scheduler_execution_token_count(fixture.locals[worker]), 1u);
     const auto *blocks =
         scheduler_state_at<SchedulerProtocolBlockTrace>(fixture.base(), fixture.storage.layout.protocol.blocks_offset);
     const auto *events = scheduler_state_at<SchedulerProtocolExecutionTrace>(
@@ -592,7 +605,7 @@ TEST_P(HbgOrderedFirstReady, ExhaustedOrdinarySupplyStopsRetriesWithoutReplacing
                 fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress
             ));
             local->continuation_task_ref = 0;
-            ASSERT_TRUE(scheduler_try_execution_continuation(
+            ASSERT_TRUE(scheduler_refill_execution_tokens(
                 fixture.graph.graph(), fixture.base(), local, fixture.run(), 0, &progress
             ));
             EXPECT_FALSE(progress);
@@ -615,7 +628,7 @@ TEST_P(HbgOrderedFirstReady, ExhaustedOrdinarySupplyStopsRetriesWithoutReplacing
     EXPECT_EQ(fixture.control(0)->claim_seal, 0u);
     EXPECT_EQ(local->issue_cursor, 0u);
     EXPECT_EQ(scheduler_cached_task_proof(local, 0), SchedulerTaskProof::NONE);
-    EXPECT_TRUE(local->issue_ticket_exhausted);
+    EXPECT_TRUE(local->issue_binding.ticket_exhausted);
     EXPECT_EQ(scheduler_execution_token_count(local), 0u);
     EXPECT_EQ(fixture.control(1)->next_block, 0u);
 
@@ -625,8 +638,8 @@ TEST_P(HbgOrderedFirstReady, ExhaustedOrdinarySupplyStopsRetriesWithoutReplacing
     );
     EXPECT_TRUE(progress);
     EXPECT_EQ(local->issue_cursor, 1u);
-    EXPECT_EQ(local->issue_task_ref, 1);
-    EXPECT_FALSE(local->issue_ticket_exhausted);
+    EXPECT_EQ(local->issue_binding.task_ref, 1);
+    EXPECT_FALSE(local->issue_binding.ticket_exhausted);
     EXPECT_EQ(fixture.control(1)->next_block, 1u);
     EXPECT_TRUE(scheduler_execution_token_has_task(local, 1));
     EXPECT_EQ(scheduler_completion_count(fixture.control(0)->completion_state), 0u);
@@ -695,7 +708,7 @@ TEST_P(HbgOrderedBlockIdentity, RealDispatchAndCompletionExecuteEveryOriginalBlo
     for (uint32_t worker = 0; worker < 6; ++worker) {
         ASSERT_TRUE(fixture.fill(worker));
     }
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 1u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 1u);
     EXPECT_EQ(scheduler_gm_fetch_add(fixture.run()->scheduler_error, UINT64_C(0)), 0u);
 }
 
@@ -799,7 +812,7 @@ TEST_P(HbgOrderedWithoutSsbuf, MultiBlockAndDependentOrdinaryTaskCompleteWithout
     for (uint32_t worker = 0; worker < 6; ++worker) {
         ASSERT_TRUE(fixture.fill(worker));
     }
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 2u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 2u);
     EXPECT_EQ(scheduler_gm_fetch_add(fixture.run()->scheduler_error, UINT64_C(0)), 0u);
 }
 
@@ -821,10 +834,7 @@ TEST_P(HbgOrdinaryTokenProbe, OrdinaryTokenRecordsDiscoveryAndAcquireBeforeDispa
     EXPECT_GT(trace.dispatch_start_cycles, 0u);
     uint32_t owner = UINT32_MAX;
     ASSERT_TRUE(hbg_test_find_eligible(fixture.locals[worker], &owner));
-    EXPECT_EQ(
-        fixture.locals[worker]->execution_at(owner).rank,
-        scheduler_order_for(fixture.base(), fixture.locals[worker], 0).rank
-    );
+    EXPECT_EQ(fixture.locals[worker]->execution_at(owner).rank, scheduler_order_for(fixture.locals[worker], 0).rank);
     EXPECT_EQ(scheduler_gm_fetch_add(fixture.run()->scheduler_error, UINT64_C(0)), 0u);
 }
 
@@ -886,9 +896,7 @@ TEST(HbgExecutionTokens, ClaimUnreadyBlocksOnceAndExecuteAfterTheDependencyGate)
         ));
         EXPECT_EQ(direct, UINT32_MAX);
         EXPECT_EQ(hbg_test_eligible_mask(local), 0u);
-        for (const auto &owned : local->execution_tokens)
-            if (owned.phase == SchedulerExecutionTokenPhase::WAIT_FANIN)
-                EXPECT_EQ(owned.state, SchedulerDispatchSlotState::FILLING);
+        EXPECT_EQ(local->execution_tokens[0].state, SchedulerDispatchSlotState::FILLING);
     }
     EXPECT_EQ(fixture.control(1)->next_block, 3u);
     EXPECT_NE(
@@ -986,9 +994,9 @@ TEST(HbgOrderedProtocol, EachBlockContributesBeforePublishingItsTrace) {
         OrderedExecution execution;
         ASSERT_TRUE(fixture.begin(worker, &execution));
         auto *local = fixture.locals[worker];
-        ASSERT_TRUE(
-            scheduler_complete_own_slot(fixture.graph.graph(), fixture.base(), local, fixture.run(), execution.slot, 4)
-        );
+        ASSERT_TRUE(scheduler_complete_lane_execution(
+            fixture.graph.graph(), fixture.base(), local, fixture.run(), execution.slot, 4
+        ));
         const auto *blocks = scheduler_state_at<SchedulerProtocolBlockTrace>(
             fixture.base(), fixture.storage.layout.protocol.blocks_offset
         );
@@ -1054,9 +1062,7 @@ TEST(HbgOrderedProtocol, ConsumedPermitPreventsPayloadSnapshotFromBeingReplaced)
         fixture.base(), fixture.storage.layout.protocol.executions_offset
     );
     const auto first = events[0];
-    SchedulerReadyClaim ready{};
-    ready.task_ref = 0;
-    scheduler_protocol_payload_publication(fixture.base(), fixture.locals[0], execution.slot, ready, true);
+    scheduler_protocol_payload_publication(fixture.base(), fixture.locals[0], execution.slot, true);
     EXPECT_EQ(events[0].publication_count, first.publication_count);
     EXPECT_EQ(events[0].publication_before_cycles, first.publication_before_cycles);
     EXPECT_EQ(events[0].publication_after_cycles, first.publication_after_cycles);
@@ -1071,9 +1077,7 @@ TEST(HbgOrderedProtocol, FinishedWorkerCannotPublishEvenAnUnsequencedPayloadSnap
     OrderedFixture fixture({{1, LaneMask::aic()}}, true);
     auto *local = fixture.locals[0];
     scheduler_protocol_finish(fixture.base(), local, true);
-    SchedulerReadyClaim ready{};
-    ready.task_ref = 0;
-    scheduler_protocol_payload_publication(fixture.base(), local, 0, ready, true);
+    scheduler_protocol_payload_publication(fixture.base(), local, 0, true);
     const auto *events = scheduler_state_at<SchedulerProtocolExecutionTrace>(
         fixture.base(), fixture.storage.layout.protocol.executions_offset
     );
@@ -1095,9 +1099,7 @@ TEST(HbgOrderedProtocol, CooperativePayloadCannotBeRepublishedBeforeItsFirstPerm
     );
     ASSERT_EQ(events[0].permit.sequence, 0u);
     const auto first = events[0];
-    SchedulerReadyClaim ready{};
-    ready.task_ref = 0;
-    scheduler_protocol_payload_publication(fixture.base(), fixture.locals[0], 0, ready, true);
+    scheduler_protocol_payload_publication(fixture.base(), fixture.locals[0], 0, true);
     EXPECT_EQ(events[0].publication_count, first.publication_count);
     EXPECT_EQ(events[0].pending_slot, first.pending_slot);
     const auto *workers = scheduler_state_at<SchedulerProtocolWorkerTrace>(

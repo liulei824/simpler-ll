@@ -125,7 +125,7 @@ struct GmMixFixture {
         storage.prepare_catalog();
         EXPECT_TRUE(scheduler_init_spmd_task_records(base(), storage.layout, 47));
         storage.run_control->active_worker_count = clusters * 3;
-        storage.run_control->expected_task_count = shapes.size();
+
         for (uint32_t worker = 0; worker < locals.size(); ++worker) {
             auto &context = storage.contexts[worker];
             for (uint32_t lane = 0; lane < 3; ++lane)
@@ -149,27 +149,9 @@ struct GmMixFixture {
         return scheduler_state_at<SchedulerTaskControl>(base(), storage.layout.task_controls_offset) + task;
     }
     SchedulerClusterSignal *signal(uint32_t cluster) { return &signals[cluster]; }
-    bool ordinary_arm(uint64_t task, uint32_t cluster, bool *published) {
-        *published = false;
-        auto *proxy = locals[cluster * 3 + 1];
-        const auto task_ref = static_cast<int64_t>(task);
-        bool progress = false;
-        if (scheduler_task_ref_is_null(proxy->cluster_pending.task_ref)) {
-            int64_t ref = SCHEDULER_TASK_REF_INVALID;
-            if (!scheduler_issue_head(graph.graph(), base(), proxy, run(), &ref, &progress)) return false;
-            if (ref != task_ref) return true;
-            if (!scheduler_cluster_mix_claim_head(graph.graph(), base(), proxy, run(), ref, &progress)) return false;
-        }
-        const uint32_t previous = signals[cluster].armed_generation;
-        if (!scheduler_cluster_mix_progress_pending(graph.graph(), base(), proxy, run(), &progress)) return false;
-        const uint32_t generation = signals[cluster].armed_generation;
-        *published =
-            scheduler_cluster_mix_armed(generation) && previous != generation && signals[cluster].task_ref == task_ref;
-        return true;
-    }
     bool ordinary_service(uint32_t worker, bool *progress, uint64_t profiling = 0) {
         *progress = false;
-        return scheduler_service_groups(graph.graph(), base(), locals[worker], run(), profiling, progress);
+        return scheduler_progress_mix_groups(graph.graph(), base(), locals[worker], run(), profiling, progress);
     }
     bool prepare_calls() { return storage.prepare_calls(graph.graph()); }
     bool claim_ordinary(uint64_t task, uint32_t worker) {
@@ -177,27 +159,32 @@ struct GmMixFixture {
         auto *local = locals[worker];
         const auto *pool = scheduler_state_at<SchedulerTaskCatalogHeader>(base(), local->config.task_catalog_offset);
         const auto catalog = scheduler_task_catalog(base(), *pool, local->config.self_core_type);
-        const auto *entry = std::find(catalog.refs, catalog.refs + catalog.count, static_cast<int64_t>(task));
-        if (entry == catalog.refs + catalog.count) return false;
+        const auto *entry =
+            std::find_if(catalog.entries, catalog.entries + catalog.count, [task](const SchedulerCatalogEntry &row) {
+                return row.ref == task;
+            });
+        if (entry == catalog.entries + catalog.count) return false;
         for (uint64_t slice = 0; slice <= catalog.count + 2 * graph.graph().task_count; ++slice) {
             const uint64_t head = local->issue_cursor;
-            const int64_t issue_task = local->issue_task_ref;
-            const uint32_t fanin = local->issue_next_fanin;
+            const int64_t issue_task = local->issue_binding.task_ref;
+            const uint32_t fanin = local->issue_binding.next_fanin;
             const uint32_t tokens = scheduler_execution_token_count(local);
             bool progress = false;
             if (!scheduler_refill_execution_tokens(graph.graph(), base(), local, run(), 0, &progress)) return false;
             if (std::any_of(
                     std::begin(local->execution_tokens), std::end(local->execution_tokens), [&](const auto &token) {
                         return token.task_ref == static_cast<int64_t>(task) &&
-                               token.phase == SchedulerExecutionTokenPhase::WAIT_FANIN &&
+                               (token.state == SchedulerDispatchSlotState::FILLING ||
+                                token.state == SchedulerDispatchSlotState::READY) &&
                                token.prepared.claimed_state != 0;
                     }
                 ))
                 return true;
             if (scheduler_execution_token_count(local) != tokens) return false;
-            if (local->issue_cursor == head && !(local->issue_next_fanin != 0 && (local->issue_task_ref != issue_task ||
-                                                                                  local->issue_next_fanin > fanin)))
-                return false;
+            const bool fanin_advanced =
+                local->issue_binding.next_fanin != 0 &&
+                (local->issue_binding.task_ref != issue_task || local->issue_binding.next_fanin > fanin);
+            if (local->issue_cursor == head && !fanin_advanced) return false;
         }
         return false;
     }
@@ -213,7 +200,7 @@ struct GmMixFixture {
     template <bool RecordProtocol = true>
     bool fill(uint32_t worker) {
         bool failed = false;
-        scheduler_fill_own_slots<RecordProtocol>(graph.graph(), base(), locals[worker], run(), 0, &failed);
+        scheduler_find_local_execution<RecordProtocol>(graph.graph(), base(), locals[worker], run(), 0, &failed);
         return !failed;
     }
     bool service_cooperative(uint32_t worker) {
@@ -221,18 +208,22 @@ struct GmMixFixture {
         return ordinary_service(worker, &progress);
     }
     bool begin(uint32_t worker, GmExecution *execution) {
-        auto *local = locals[worker];
         uint32_t slot = UINT32_MAX;
-        if (!hbg_test_find_eligible(local, &slot)) return false;
+        return hbg_test_find_eligible(locals[worker], &slot) && begin(worker, slot, execution);
+    }
+    bool begin(uint32_t worker, uint32_t slot, GmExecution *execution) {
+        auto *local = locals[worker];
+        if (slot >= SCHEDULER_LOCAL_EXECUTION_COUNT ||
+            local->execution_at(slot).state != SchedulerDispatchSlotState::READY)
+            return false;
         bool permit = false;
-        if (!scheduler_can_enter_execution(graph.graph(), base(), local, run(), slot, &permit)) return false;
+        if (!hbg_test_check_ready_order(graph.graph(), base(), local, run(), slot, &permit)) return false;
         if (!permit) return false;
         if (!hbg_test_begin_execution(local, slot)) return false;
         const auto index = local->execution_at(slot).prepared.execution_index;
         auto *call = scheduler_prepared_call_at(base(), local->config.prepared, index);
         auto *binding = scheduler_execution_binding_at(base(), local->config.prepared, index);
-        const auto address =
-            local->execution_at(slot).predicate == SchedulerPredicateState::FAIL ? 0 : call->function_bin_addr;
+        const auto address = local->execution_at(slot).skip_kernel ? 0 : call->function_bin_addr;
         const GmExecution entry = {
             local->execution_at(slot).task_ref,
             static_cast<uint32_t>(binding->local_context.block_idx),
@@ -249,7 +240,7 @@ struct GmMixFixture {
     template <bool RecordProtocol = true>
     bool complete(const GmExecution &execution, uint64_t profiling = 0) {
         auto *local = locals[execution.worker];
-        return scheduler_complete_own_slot<RecordProtocol>(
+        return scheduler_complete_lane_execution<RecordProtocol>(
             graph.graph(), base(), local, run(), execution.slot, profiling
         );
     }

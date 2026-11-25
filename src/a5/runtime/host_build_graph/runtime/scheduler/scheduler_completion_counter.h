@@ -22,16 +22,28 @@ scheduler_completion_counter_at(__gm__ void *base, uint64_t offset, int64_t task
     return counter->add_address == 0 ? nullptr : counter;
 }
 
+inline __aicore__ const __gm__ SchedulerTaskCompletionCounter *
+scheduler_execution_counter_at(__gm__ void *base, uint64_t offset, int64_t task) {
+    if constexpr (SCHEDULER_REQUIRES_CNT_NOTIFY)
+        return scheduler_state_at<SchedulerTaskCompletionCounter>(base, offset) + task;
+    return scheduler_completion_counter_at(base, offset, task);
+}
+
+inline __aicore__ bool scheduler_execution_uses_counter(const __gm__ SchedulerTaskCompletionCounter *counter) {
+    return SCHEDULER_REQUIRES_CNT_NOTIFY || counter != nullptr;
+}
+
 inline __aicore__ int scheduler_completion_counter_observe(const __gm__ SchedulerTaskCompletionCounter &counter) {
     const uint32_t value = scheduler_notify_query(*reinterpret_cast<__gm__ volatile uint32_t *>(counter.read_address));
-    // A later task in this chain can legitimately exceed our threshold.
-    if (value > counter.limit) return -1;
-    return value >= counter.threshold ? 1 : 0;
+    return scheduler_classify_completion_counter(value, counter.threshold, counter.limit);
 }
 
 inline __aicore__ void
-scheduler_completion_counter_add(const __gm__ SchedulerTaskCompletionCounter &counter, uint32_t credits) {
-    scheduler_notify_add(*reinterpret_cast<__gm__ volatile uint32_t *>(counter.add_address), credits);
+scheduler_publish_counter_credit(const __gm__ SchedulerTaskCompletionCounter &counter, bool extra_credit = false) {
+    auto &address = *reinterpret_cast<__gm__ volatile uint32_t *>(counter.add_address);
+    scheduler_cache_barrier();
+    scheduler_notify_increment(address);
+    if (extra_credit) scheduler_notify_increment(address);
 }
 
 struct SchedulerCounterProtocolActor {
@@ -79,8 +91,7 @@ static inline __aicore__ bool scheduler_counter_publish_condition(
         event->source = acquired ? 1 : 0;
         event->credits = 1;
     }
-    scheduler_cache_barrier();
-    scheduler_completion_counter_add(counter, 1);
+    scheduler_publish_counter_credit(counter);
     if (event != nullptr) {
         if (!scheduler_protocol_stamp(base, &actor, layout, &event->after)) return false;
         scheduler_protocol_publish_record(event);

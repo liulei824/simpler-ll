@@ -82,9 +82,9 @@ class DeviceRunner : public DeviceRunnerBase {
     friend class RunRetentionProbePeer;
 
 public:
-    bool supports_pmu_capture() const override { return SIMPLER_DFX != 0; }
-    bool supports_swimlane_capture() const override { return SIMPLER_DFX != 0; }
-    bool supports_args_dump_capture() const override { return SIMPLER_DFX != 0; }
+    bool supports_caller_pmu() const override { return SIMPLER_DFX != 0; }
+    bool supports_caller_swimlane() const override { return SIMPLER_DFX != 0; }
+    bool supports_caller_args_dump() const override { return SIMPLER_DFX != 0; }
 
     DeviceRunner() = default;
     int acquire_scheduler_notifications(
@@ -154,7 +154,6 @@ public:
      * a5 fills the per-core register table only: it has no ffts_base_addr
      * field. The table is allocated on `mem_alloc_`.
      */
-    int fill_persistent_arch_fields(KernelArgs *args, uint64_t device_id) override;
 
     // `upload_chip_callable_buffer`, `register_callable`,
     // `record_host_orch_callable`, `unregister_callable`, `has_callable`,
@@ -175,6 +174,11 @@ public:
      * @return 0 on success, error code on failure.
      */
     int ensure_acl_ready(int device_id);
+
+    int ensure_host_mapping_acl();
+    rtContext_t host_mapping_context(int device) {
+        return device >= 0 && device_id() == device && !execution_mode_latch().is_kernel() ? owned_context_ : nullptr;
+    }
     /** Terminal Host last-use proof; keeps ACL mappings alive for explicit unregister. */
     int quiesce_host_uses();
 
@@ -232,6 +236,7 @@ private:
     // `configure_aicore_op_timeout`, and `validate_active_callable` are inherited
     // (protected) from `DeviceRunnerBase`.
 
+    int acquire_acl_init_reference();
     int capture_owned_context(int device_id);
     int finalize_unbound() override;
 

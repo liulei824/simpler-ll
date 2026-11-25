@@ -63,6 +63,7 @@
 #include "scheduler/scheduler_async_layout.h"
 #include "scheduler/scheduler_args_dump.h"
 #include "scheduler/scheduler_graph.h"
+#include "scheduler/scheduler_task_catalog.h"
 #include "scheduler/scheduler_graph_binding.h"
 #endif
 
@@ -210,7 +211,6 @@ void access_entry(const ChipTaskArgs &args) {
 }
 
 struct FakeHostApi {
-    std::unordered_map<int32_t, HostCallableAsyncCapabilities> callable_capabilities;
     int staging_status{0};
     int arena_status{0};
     bool retain_plan{false};
@@ -300,14 +300,6 @@ struct FakeHostApi {
 };
 
 FakeHostApi *g_fake = nullptr;
-
-void register_test_callable(
-    Runtime &runtime, const uint64_t *objects, uint64_t object_address, uint64_t entry_address, uint32_t count,
-    const CoreAsyncCapability *capabilities
-) {
-    runtime.set_callable_tables(objects, object_address, entry_address, count);
-    g_fake->callable_capabilities[runtime.get_active_callable_id()] = {capabilities, count};
-}
 
 OrchContext *g_orch_runtime = nullptr;
 void capture_orch_bind(OrchContext *ctx) { g_orch_runtime = ctx; }
@@ -584,7 +576,7 @@ void fake_set_retained(void *, uint32_t, void *addr, size_t size) {
     g_fake->retained_addr = addr;
     g_fake->retained_size = size;
 }
-int fake_setup_static_arena(void *, uint32_t, size_t heap, size_t, size_t arena) {
+int fake_setup_static_arena(void *, uint32_t /*pipeline_slot*/, RegionBanks, size_t heap, size_t, size_t arena) {
     if (g_fake->arena_status != 0) return g_fake->arena_status;
     g_fake->requested_arena_bytes = arena;
     g_fake->requested_heap_bytes = heap;
@@ -596,7 +588,7 @@ void *aligned_in(std::vector<uint8_t> &v) {
     auto raw = reinterpret_cast<uintptr_t>(v.data());
     return reinterpret_cast<void *>((raw + kAlign - 1) & ~static_cast<uintptr_t>(kAlign - 1));
 }
-void *fake_acquire_gm_heap(void *, uint32_t) { return aligned_in(g_fake->gm_heap); }
+void *fake_acquire_gm_heap(void *, uint32_t /*pipeline_slot*/, uint32_t) { return aligned_in(g_fake->gm_heap); }
 void *fake_acquire_runtime_arena(void *, uint32_t) { return aligned_in(g_fake->runtime_arena); }
 int fake_acquire_sm_mirror(void *, uint32_t, size_t bytes, size_t alignment, void **out) {
     g_fake->sm_mirror.assign(bytes + alignment, 0);
@@ -744,12 +736,6 @@ int fake_caller_device_span_written_by_other_run(void *, uint64_t, uint64_t addr
 const HostApiOps &fake_ops() {
     static const HostApiOps ops = []() {
         HostApiOps r{};
-        r.get_callable_async_capabilities = [](void *,
-                                               int32_t callable_id) -> std::optional<HostCallableAsyncCapabilities> {
-            const auto found = g_fake->callable_capabilities.find(callable_id);
-            if (found == g_fake->callable_capabilities.end()) return std::nullopt;
-            return found->second;
-        };
         r.device_malloc = fake_device_malloc;
         r.device_free = fake_device_free;
         r.copy_to_device = fake_copy_to_device;
@@ -813,11 +799,11 @@ protected:
     // A Runtime as init leaves it: bind derives block_dim as
     // worker_count / PLATFORM_CORES_PER_BLOCKDIM and fails before it reaches the
     // staging ledger if that is zero.
-    static void init_runtime(Runtime &rt) {
-        rt.dev.worker_count = PLATFORM_CORES_PER_BLOCKDIM;
+    static void init_runtime(Runtime &rt, int clusters = 1) {
+        rt.dev.worker_count = clusters * PLATFORM_CORES_PER_BLOCKDIM;
         for (int i = 0; i < rt.dev.worker_count; ++i) {
-            rt.dev.workers[i].core_type = CoreType::AIV;
-            rt.dev.workers[i].physical_core_id = static_cast<uint32_t>(i);
+            rt.get_workers()[i].core_type = CoreType::AIV;
+            rt.get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
         }
     }
 
@@ -1139,14 +1125,12 @@ TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {
         Runtime runtime;
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
-        auto callable =
-            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0, {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0});
+        auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
         reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
         const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
         const uint64_t entries[] = {0x1000};
-        register_test_callable(
-            runtime, objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1,
-            &reinterpret_cast<const CoreCallable *>(objects[0])->async_capability_
+        runtime.set_callable_tables(
+            objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1
         );
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -1155,12 +1139,12 @@ TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {
         const auto *sm = static_cast<const char *>(runtime.get_gm_sm_ptr());
         ASSERT_NE(publication.source, nullptr);
         ASSERT_NE(sm, nullptr);
+        const auto published_bytes = publication.bytes;
         const bool resident = std::strcmp(get_platform(), "a5sim") == 0;
         if (resident) {
             EXPECT_EQ(sm, arena);
             EXPECT_EQ(publication.device_target, arena);
-            EXPECT_EQ(publication.bytes, runtime.dev.sm_image_bytes);
-            EXPECT_EQ(fake_.requested_arena_bytes, runtime.dev.sm_image_bytes);
+            EXPECT_EQ(fake_.requested_arena_bytes, published_bytes);
             EXPECT_EQ(runtime.get_prebuilt_arena_base(), nullptr);
             EXPECT_EQ(runtime.get_prebuilt_runtime_offset(), 0u);
         } else {
@@ -1180,6 +1164,34 @@ TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {
             const auto *header = static_cast<const SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
             EXPECT_EQ(header->tasks.total_tasks, runtime.dev.host_total_tasks);
         }
+#if __has_include("scheduler/scheduler_args_dump.h")
+        else {
+            const auto *context =
+                reinterpret_cast<const SchedulerWorkerContext *>(runtime.dev.scheduler_bootstrap.worker_context_base);
+            ASSERT_NE(context, nullptr);
+            if (entry != recording_orch_entry) {
+                EXPECT_EQ(published_bytes, runtime.dev.sm_image_bytes);
+                EXPECT_EQ(context->native_graph_address, 0u);
+                EXPECT_EQ(context->native_graph_bytes, 0u);
+                continue;
+            }
+            const uint64_t image_base = reinterpret_cast<uint64_t>(sm);
+            EXPECT_GE(context->native_graph_address, image_base + runtime.dev.sm_image_bytes);
+            EXPECT_EQ(context->native_graph_address + context->native_graph_bytes, image_base + published_bytes);
+            const uint64_t state_base = context->scheduler_state_base_address;
+            EXPECT_TRUE(
+                state_base + context->scheduler_state_bytes <= image_base || image_base + published_bytes <= state_base
+            );
+            const SchedulerNativeGraphHeader *header = scheduler_native_header_checked(
+                context->native_graph_address, context->native_graph_bytes, context->native_header_offset,
+                context->graph_task_count, context->original_task_count
+            );
+            ASSERT_NE(header, nullptr);
+            const auto *summary =
+                reinterpret_cast<const SchedulerGraphSummary *>(state_base + context->graph_summary_offset);
+            EXPECT_EQ(header->run_epoch, summary->run_epoch);
+        }
+#endif
     }
 }
 
@@ -1215,12 +1227,10 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     const size_t image_bytes = runtime_device_initialized_prefix_size(runtime);
     const size_t extent_bytes = runtime_device_extent_size(runtime);
     ASSERT_EQ(extent_bytes, sizeof(DeviceRuntimeLaunchDesc));
-    ASSERT_EQ(steady_bytes, offsetof(DeviceRuntimeLaunchDesc, workers))
-        << "a steady-state run must stop before the handshake region";
-    ASSERT_EQ(image_bytes, offsetof(DeviceRuntimeLaunchDesc, teardown_gates))
-        << "no publication may reach the device-initialized gate tail";
-    ASSERT_LT(steady_bytes, image_bytes) << "the handshake region is still in the steady upload";
-    ASSERT_LT(image_bytes, extent_bytes) << "the gate tail is still crossing to the device";
+    ASSERT_EQ(steady_bytes, sizeof(DeviceRuntimeLaunchDesc));
+    ASSERT_EQ(image_bytes, sizeof(DeviceRuntimeLaunchDesc));
+    ASSERT_EQ(steady_bytes, image_bytes);
+    ASSERT_EQ(image_bytes, extent_bytes);
     ASSERT_LT(image_bytes, sizeof(Runtime)) << "the whole object is still crossing to the device";
 
     // Search the longest thing the host ever publishes — the initializing
@@ -1354,15 +1364,11 @@ TEST_F(HbgBindLedgerTest, AllMetadataSourcesSurviveBindAndPublishInOrder) {
 TEST_F(HbgBindLedgerTest, DelayedGraphRecordingKeepsItsOwningSubmitIndex) {
     Runtime runtime;
     init_runtime(runtime);
-    auto callable =
-        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0, {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0});
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entries[] = {0x1000};
-    register_test_callable(
-        runtime, objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1,
-        &reinterpret_cast<const CoreCallable *>(objects[0])->async_capability_
-    );
+    runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
     eps_ = {delayed_graph_recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -1390,15 +1396,11 @@ TEST_F(HbgBindLedgerTest, DelayedGraphRecordingKeepsItsOwningSubmitIndex) {
 TEST_F(HbgBindLedgerTest, ConcurrentGraphRecordingsKeepTheirOwnSubmitIndices) {
     Runtime runtime;
     init_runtime(runtime);
-    auto callable =
-        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0, {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0});
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entries[] = {0x1000};
-    register_test_callable(
-        runtime, objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1,
-        &reinterpret_cast<const CoreCallable *>(objects[0])->async_capability_
-    );
+    runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
     eps_ = {concurrent_graph_recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     const uint64_t task_window[4] = {32, 0, 0, 0};
@@ -1445,17 +1447,15 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable =
-        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0, {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0});
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     // The one-entry function tables a registration would own for this callable:
     // the object view addresses the CoreCallable, the entry view carries the
     // address the a5 AICore scheduler dispatches through.
     const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entry_table[] = {0x1000};
-    register_test_callable(
-        runtime, object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1,
-        &reinterpret_cast<const CoreCallable *>(object_table[0])->async_capability_
+    runtime.set_callable_tables(
+        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
     );
     const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
     uint32_t resident_mode = 0;
@@ -1494,8 +1494,8 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
             EXPECT_GE(base, reinterpret_cast<uint64_t>(scheduler.device_target));
             EXPECT_LT(base, reinterpret_cast<uint64_t>(scheduler.device_target) + scheduler.bytes);
             for (int i = 0; i < runtime.get_worker_count(); ++i) {
-                EXPECT_EQ(runtime.dev.workers[i].task, 0u) << "handshake state is the AICPU's to write";
-                EXPECT_EQ(runtime.dev.workers[i].aicpu_ready, 0u);
+                EXPECT_EQ(runtime.get_workers()[i].task, 0u) << "handshake state is the AICPU's to write";
+                EXPECT_EQ(runtime.get_workers()[i].aicpu_ready, 0u);
             }
         }
         destinations.push_back(pending.device_target);
@@ -1524,17 +1524,15 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable =
-        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0, {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0});
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     // The one-entry function tables a registration would own for this callable:
     // the object view addresses the CoreCallable, the entry view carries the
     // address the a5 AICore scheduler dispatches through.
     const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entry_table[] = {0x1000};
-    register_test_callable(
-        runtime, object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1,
-        &reinterpret_cast<const CoreCallable *>(object_table[0])->async_capability_
+    runtime.set_callable_tables(
+        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
     );
     const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
     for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, mixed_orch_entry}) {
@@ -1946,14 +1944,12 @@ TEST_F(HbgHostAccessContractTest, DisjointDeviceWriterDoesNotGrantHostAccess) {
         auto runtime_cleanup = cleanup_runtime(runtime);
         // a5sim resolves the callable metadata while constructing its scheduler
         // image, even though this memory backend never launches the kernel.
-        auto callable =
-            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0, {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0});
+        auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
         reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
         const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
         const uint64_t entry_table[] = {0x1000};
-        register_test_callable(
-            runtime, object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1,
-            &reinterpret_cast<const CoreCallable *>(object_table[0])->async_capability_
+        runtime.set_callable_tables(
+            object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
         );
         std::vector<uint8_t> input(4, 0x17);
         ChipStorageTaskArgs args;
@@ -1982,15 +1978,13 @@ protected:
 
     // The one-entry function tables a registration would own: create_scheduler_state
     // refuses a task whose kernel id has no registered address.
-    void
-    install_callable_tables(Runtime &rt, CoreAsyncCapability capability = {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0}) {
-        callable_ = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0, capability);
+    void install_callable_tables(Runtime &rt) {
+        callable_ = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
         reinterpret_cast<CoreCallable *>(callable_.data())->set_resolved_addr(0x1000);
         object_table_[0] = reinterpret_cast<uint64_t>(callable_.data());
         entry_table_[0] = 0x1000;
-        register_test_callable(
-            rt, object_table_, reinterpret_cast<uint64_t>(object_table_), reinterpret_cast<uint64_t>(entry_table_), 1,
-            &reinterpret_cast<const CoreCallable *>(object_table_[0])->async_capability_
+        rt.set_callable_tables(
+            object_table_, reinterpret_cast<uint64_t>(object_table_), reinterpret_cast<uint64_t>(entry_table_), 1
         );
     }
 
@@ -2046,10 +2040,8 @@ protected:
         first.runtime->dev.chip_swimlane_level = static_cast<uint32_t>(before.enable_chip_swimlane);
         second.runtime->dev.chip_swimlane_level = static_cast<uint32_t>(after.enable_chip_swimlane);
         install_callable_tables(*first.runtime);
-        register_test_callable(
-            *second.runtime, object_table_, reinterpret_cast<uint64_t>(object_table_),
-            reinterpret_cast<uint64_t>(entry_table_), 1,
-            &reinterpret_cast<const CoreCallable *>(object_table_[0])->async_capability_
+        second.runtime->set_callable_tables(
+            object_table_, reinterpret_cast<uint64_t>(object_table_), reinterpret_cast<uint64_t>(entry_table_), 1
         );
         eps_ = {ordinary_orch_entry, capture_orch_bind};
         ChipStorageTaskArgs args;
@@ -2229,9 +2221,8 @@ TEST_F(HbgResidentSchedulerStorageTest, TwoPipelineSlotsHoldDistinctStorage) {
     init_runtime(second);
     auto cleanup_first = cleanup_runtime(first);
     install_callable_tables(first);
-    register_test_callable(
-        second, object_table_, reinterpret_cast<uint64_t>(object_table_), reinterpret_cast<uint64_t>(entry_table_), 1,
-        &reinterpret_cast<const CoreCallable *>(object_table_[0])->async_capability_
+    second.set_callable_tables(
+        object_table_, reinterpret_cast<uint64_t>(object_table_), reinterpret_cast<uint64_t>(entry_table_), 1
     );
     eps_ = {ordinary_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
@@ -2475,14 +2466,12 @@ TEST_F(HbgBindLedgerTest, AnOrdinaryRunAfterAGraphRunNamesNoSection) {
     // The ordinary run below selects a5's AICore scheduler, which resolves every
     // task's callable at bind, so this run needs the tables a registration would
     // have installed.
-    auto callable =
-        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0, {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0});
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entry_table[] = {0x1000};
-    register_test_callable(
-        runtime, object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1,
-        &reinterpret_cast<const CoreCallable *>(object_table[0])->async_capability_
+    runtime.set_callable_tables(
+        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
     );
     ChipStorageTaskArgs args;
 
@@ -2902,18 +2891,16 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable =
-        make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0, {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0});
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
     reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
     const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
     const uint64_t entries[] = {0x1000};
-    register_test_callable(
-        runtime, objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1,
-        &reinterpret_cast<const CoreCallable *>(objects[0])->async_capability_
-    );
+    runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
     struct Captured {
         void *target;
         std::vector<uint8_t> bytes;
+        bool execution_image;
+        size_t target_bytes;
     };
     struct Staging {
         std::vector<Captured> captured;
@@ -2921,6 +2908,8 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         int rc{0};
     } staging;
     HostApiOps ops = fake_ops();
+    const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
+    ops.launch_owns_execution_image = a5;
     ops.stage_launch_metadata = [](void *ctx, uint32_t slot, const HostMetadataRegion *regions, size_t count) {
         EXPECT_EQ(slot, 0u);
         auto &state = *static_cast<Staging *>(ctx);
@@ -2929,14 +2918,17 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         state.captured.clear();
         for (size_t i = 0; i < count; ++i) {
             const auto *source = static_cast<const uint8_t *>(regions[i].host_source);
-            state.captured.push_back({regions[i].device_target, {source, source + regions[i].bytes}});
+            const auto &region = regions[i];
+            const size_t target_bytes = std::min<uint64_t>(region.bytes, region.mutable_prefix_bytes);
+            state.captured.push_back(
+                {region.device_target, {source, source + region.bytes}, region.execution_image, target_bytes}
+            );
         }
         return 0;
     };
     api_ = HostApi(&staging, 0, 0, 1, &ops);
-    const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
-    for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, ordinary_orch_entry}) {
-        SCOPED_TRACE(entry == ordinary_orch_entry ? "resident" : "graph");
+    for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, empty_orch_entry, ordinary_orch_entry}) {
+        SCOPED_TRACE(entry == empty_orch_entry ? "empty" : entry == ordinary_orch_entry ? "resident" : "graph");
         eps_ = {entry, capture_orch_bind};
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
@@ -2946,14 +2938,18 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         std::vector<Captured> expected;
         for (const auto &region : pending.prerequisites) {
             const auto *source = static_cast<const uint8_t *>(region.source);
-            expected.push_back({region.device_target, {source, source + region.bytes}});
+            expected.push_back({region.device_target, {source, source + region.bytes}, false, region.bytes});
             std::memset(region.device_target, 0xa5, region.bytes);
         }
         void *image_target = pending.device_target;
         const auto *image_source = static_cast<const uint8_t *>(pending.source);
         const std::vector<uint8_t> image(image_source, image_source + pending.bytes);
-        expected.push_back({image_target, image});
-        std::memset(image_target, 0xa5, pending.bytes);
+        const size_t target_bytes = std::min(pending.bytes, pending.mutable_prefix_bytes);
+        ASSERT_EQ(target_bytes, pending.bytes);
+        EXPECT_TRUE(pending.image_references.empty());
+        if (a5) EXPECT_EQ(fake_.requested_arena_bytes, target_bytes);
+        expected.push_back({image_target, image, true, target_bytes});
+        std::memset(image_target, 0xa5, target_bytes);
         const int copies = fake_.copy_count;
         const int calls = staging.calls;
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
@@ -2963,8 +2959,10 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         for (size_t i = 0; i < expected.size(); ++i) {
             EXPECT_EQ(staging.captured[i].target, expected[i].target);
             EXPECT_EQ(staging.captured[i].bytes, expected[i].bytes);
+            EXPECT_EQ(staging.captured[i].target_bytes, expected[i].target_bytes);
+            EXPECT_EQ(staging.captured[i].execution_image, expected[i].execution_image);
             const auto *target = static_cast<const uint8_t *>(expected[i].target);
-            EXPECT_TRUE(std::all_of(target, target + expected[i].bytes.size(), [](uint8_t b) {
+            EXPECT_TRUE(std::all_of(target, target + expected[i].target_bytes, [](uint8_t b) {
                 return b == 0xa5;
             }));
         }
@@ -2997,18 +2995,61 @@ TEST_F(HbgBindLedgerTest, MissingFinishCallbackRejectsBeforeOrchestration) {
     EXPECT_EQ(runtime.pending_publication().bytes, 0u);
 }
 
-TEST_F(HbgResidentSchedulerStorageTest, PartialNotificationPoolsKeepProgressChainsDoneAndCheckDisjoint) {
+TEST_F(HbgResidentSchedulerStorageTest, DeferredProducersKeepIndependentTasksBeforeDependentWaves) {
+    eps_.bind = capture_orch_bind;
+    eps_.entry = [](const ChipTaskArgs &) {
+        auto &orch = *g_orch_runtime->orchestrator;
+        MixedKernels kernels{};
+        kernels.aiv0_kernel_id = 0;
+        CoreTaskArgs side;
+        side.launch_spec.set_block_num(3);
+        ASSERT_TRUE(orch.submit_task(kernels, side).task_id().is_valid());
+        CoreTaskArgs ordinary;
+        const auto root = orch.submit_task(kernels, ordinary).task_id();
+        ASSERT_TRUE(root.is_valid());
+        CoreTaskArgs wave;
+        wave.launch_spec.set_block_num(6);
+        wave.set_dependencies(&root, 1);
+        const auto child = orch.submit_task(kernels, wave).task_id();
+        ASSERT_TRUE(child.is_valid());
+        CoreTaskArgs leaf;
+        leaf.set_dependencies(&child, 1);
+        ASSERT_TRUE(orch.submit_task(kernels, leaf).task_id().is_valid());
+    };
+    Runtime runtime;
+    init_runtime(runtime, 4);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime);
+    ChipStorageTaskArgs args;
+    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_FALSE(runtime.pending_publication().prerequisites.empty());
+    const auto &region = runtime.pending_publication().prerequisites.front();
+    auto *source = const_cast<void *>(static_cast<const void *>(region.source));
+    const auto context_offset =
+        runtime.dev.scheduler_bootstrap.worker_context_base - reinterpret_cast<uint64_t>(region.device_target);
+    const auto *ctx = scheduler_state_at<SchedulerWorkerContext>(source, context_offset);
+    const auto *summary = scheduler_state_at<SchedulerGraphSummary>(source, ctx->graph_summary_offset);
+    const auto *header = scheduler_state_at<SchedulerTaskCatalogHeader>(source, summary->task_catalog_offset);
+    const auto vector = scheduler_task_catalog(source, *header, 1);
+    ASSERT_EQ(vector.count, 4u);
+    std::vector<int64_t> refs;
+    for (uint32_t index = 0; index < vector.count; ++index)
+        refs.push_back(vector.entries[index].ref);
+    EXPECT_EQ(refs, (std::vector<int64_t>{1, 0, 2, 3}));
+    ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+}
+
+TEST_F(HbgResidentSchedulerStorageTest, IndependentAsyncSinksUseAvailableChainAndDoneSlots) {
     HostApiOps ops = fake_ops();
     ops.acquire_scheduler_notifications = [](void *, uint32_t, SchedulerNotificationPurpose purpose, size_t count,
                                              SchedulerDoneNotifications *out) {
         *out = {std::vector<uint64_t>(count), std::vector<uint64_t>(count), {}};
-        if (purpose == SchedulerNotificationPurpose::COMPLETION_COUNTER && count == 3) {
-            // Two of three slots are available: progress and the first independent task.
-            out->addresses = {0x1000, 0x1020, 0};
-            out->add_addresses = {0x1008, 0x1028, 0};
-        } else if (purpose == SchedulerNotificationPurpose::TASK_STATE && count == 3) {
-            // DONE accepts a word-aligned SET address. Only the second CHECK half has bit aliases.
-            out->addresses = {0x2004, 0x2044, 0x2080};
+        if (purpose == SchedulerNotificationPurpose::HBG_REQUIRED_COMPLETION_COUNTER && count == 2) {
+            // One of the two independent tasks fits the INC pool.
+            out->addresses = {0x1000, 0};
+            out->add_addresses = {0x1008, 0};
+        } else if (purpose == SchedulerNotificationPurpose::HBG_REQUIRED_TASK_STATE && count == 1) {
+            out->addresses = {0x2004};
         } else {
             return -1;
         }
@@ -3018,7 +3059,7 @@ TEST_F(HbgResidentSchedulerStorageTest, PartialNotificationPoolsKeepProgressChai
     Runtime rt;
     init_runtime(rt);
     auto cleanup = cleanup_runtime(rt);
-    install_callable_tables(rt, {1, CoreAsyncMode::DEFERRED, 1, 1, 0});
+    install_callable_tables(rt);
     eps_ = {
         [](const ChipTaskArgs &) {
             MixedKernels kernels{};
@@ -3039,23 +3080,23 @@ TEST_F(HbgResidentSchedulerStorageTest, PartialNotificationPoolsKeepProgressChai
         rt.dev.scheduler_bootstrap.worker_context_base - reinterpret_cast<uint64_t>(region.device_target);
     const auto &ctx = *reinterpret_cast<const SchedulerWorkerContext *>(base + offset);
     const auto &run = *reinterpret_cast<const SchedulerRunControl *>(base + ctx.run_control_offset);
-    EXPECT_EQ(run.run_completed_read_address, 0x1000u);
-    EXPECT_EQ(run.run_completed_add_address, 0x1008u);
+    ASSERT_EQ(run.sink_count, 2u);
+    const auto *sinks = reinterpret_cast<const uint32_t *>(base + run.sinks_offset);
+    EXPECT_EQ(sinks[0], 0u);
+    EXPECT_EQ(sinks[1], 1u);
     const auto *chains =
         reinterpret_cast<const SchedulerTaskCompletionCounter *>(base + ctx.completion_counters_offset);
-    EXPECT_EQ(chains[0].read_address, 0x1020u);
-    EXPECT_EQ(chains[0].add_address, 0x1028u);
-    EXPECT_EQ(chains[1].read_address, 0u);
-    const auto *done = reinterpret_cast<const uint64_t *>(base + ctx.done_notifications_offset);
-    EXPECT_EQ(done[0], 0u);
-    EXPECT_EQ(done[1], 0x2004u);
+    EXPECT_EQ(chains[0].read_address, 0x1000u);
+    EXPECT_EQ(chains[0].add_address, 0x1008u);
+    EXPECT_EQ(chains[0].threshold, 34u);
+    EXPECT_EQ(chains[1].read_address, 0x2004u);
+    EXPECT_EQ(chains[1].add_address, 0u);
+    EXPECT_EQ(chains[1].threshold, 1u);
+    EXPECT_EQ(chains[1].limit, 1u);
     const auto &summary = *reinterpret_cast<const SchedulerGraphSummary *>(base + ctx.graph_summary_offset);
     ASSERT_NE(summary.async_layout_offset, 0u);
     const auto &layout = *reinterpret_cast<const SchedulerAsyncLayout *>(base + summary.async_layout_offset);
-    const auto *directory = reinterpret_cast<const SchedulerAsyncDirectoryWord *>(base + layout.check_directory_offset);
     ASSERT_EQ(layout.group_count, 34u);
-    EXPECT_EQ(directory[0].notification_addresses[0], 0u);
-    EXPECT_EQ(directory[0].notification_addresses[1], 0x2080u);
 }
 
 TEST_F(HbgResidentSchedulerStorageTest, GraphHeapReservationContainsArgumentsWithoutAicpuTaskStorage) {
@@ -3087,7 +3128,9 @@ TEST_F(HbgResidentSchedulerStorageTest, GraphHeapReservationContainsArgumentsWit
         capture_orch_bind
     };
     ChipStorageTaskArgs args;
-    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    const uint64_t window[4] = {8, 0, 0, 0};
+    const uint64_t heap[4] = {CHIP_ALIGN_UP(2 * 16 * 64, DeviceArena::kDefaultBaseAlign), 0, 0, 0};
+    ASSERT_EQ(bind_callable_to_runtime_impl(&runtime, &api_, &args, &eps_, nullptr, 0, window, heap, nullptr), 0);
     EXPECT_EQ(fake_.requested_heap_bytes, CHIP_ALIGN_UP(2 * 16 * 64, DeviceArena::kDefaultBaseAlign));
     EXPECT_LT(fake_.requested_heap_bytes, 2 * 16 * sizeof(ChipTaskStorage));
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
@@ -3101,8 +3144,6 @@ TEST_F(HbgResidentSchedulerStorageTest, ArgsDumpUsesCurrentAicoreNodesAndCharged
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
         install_callable_tables(runtime);
-        // This publication-order case explicitly includes deferred storage.
-        reinterpret_cast<CoreCallable *>(callable_.data())->async_capability_ = {1, CoreAsyncMode::DEFERRED, 4, 3, 0};
         eps_ = {entry, capture_orch_bind};
         runtime.dev.dump_args_level = static_cast<uint32_t>(DumpArgsLevel::FULL);
         ChipStorageTaskArgs args;
@@ -3131,7 +3172,7 @@ TEST_F(HbgResidentSchedulerStorageTest, ArgsDumpUsesCurrentAicoreNodesAndCharged
         ASSERT_LE(summary->async_layout_offset + sizeof(SchedulerAsyncLayout), region.bytes);
         const auto *async = reinterpret_cast<const SchedulerAsyncLayout *>(source + summary->async_layout_offset);
         EXPECT_EQ(async->image_bytes, context->scheduler_state_bytes);
-        EXPECT_EQ(async->group_leases_offset, region.bytes);
+        EXPECT_EQ(async->group_progress_offset, region.bytes);
         EXPECT_LT(region.bytes, context->scheduler_state_bytes);
         const auto *tasks = reinterpret_cast<const SchedulerArgsDumpTask *>(
             reinterpret_cast<const uint8_t *>(dump) + dump->tasks_offset
@@ -3170,9 +3211,9 @@ TEST_F(HbgResidentSchedulerStorageTest, ArgsDumpUsesCurrentAicoreNodesAndCharged
             device_context->graph_storage_address,
             device_context->graph_task_count,
             device_context->task_window_last_index,
-            device_context->scheduler_state_base_address,
+            device_context->native_graph_address,
             device_context->native_header_offset,
-            device_context->scheduler_state_bytes,
+            device_context->native_graph_bytes,
             static_cast<uint32_t>(device_context->original_task_count),
         };
         SchedulerGraphAccess graph(view);
@@ -3244,42 +3285,36 @@ TEST_F(HbgResidentSchedulerStorageTest, ArgsDumpExcludesPendingInlineControlOper
 
 #endif
 
-TEST(HbgAsyncCapabilityBinding, UsesOnlyTheActiveCallableAndClearsOnRebind) {
+TEST(HbgInputCacheProofBinding, ReusedCallableAndFunctionIdsFollowOnlyTheirCurrentRegistration) {
     Runtime runtime;
-    const uint64_t first_objects[] = {0x1000, 0, 0x3000};
-    const CoreAsyncCapability first_capabilities[] = {
-        {1, CoreAsyncMode::SYNCHRONOUS, 0, 0, 0}, {}, {1, CoreAsyncMode::DEFERRED, 4, 3, 0}
-    };
-    EXPECT_THROW(runtime.get_function_async_capability(0), std::invalid_argument);
-    HostCallableAsyncCapabilities view{first_capabilities, 3};
-    HostApiOps ops{};
-    ops.get_callable_async_capabilities = [](void *ctx, int32_t id) -> std::optional<HostCallableAsyncCapabilities> {
-        if (id != 17) return std::nullopt;
-        return *static_cast<HostCallableAsyncCapabilities *>(ctx);
-    };
-    HostApi api(&view, 0, 0, 1, &ops);
-    runtime.set_active_callable_id(17);
-    runtime.set_callable_tables(first_objects, 0x4000, 0, 3);
-    ASSERT_TRUE(runtime.bind_callable_async_capabilities(api));
-    EXPECT_EQ(runtime.get_function_async_capability(0).mode, CoreAsyncMode::SYNCHRONOUS);
-    EXPECT_EQ(runtime.get_function_async_capability(2).max_conditions, 4);
-    EXPECT_THROW(runtime.get_function_async_capability(1), std::invalid_argument);
-    EXPECT_THROW(runtime.get_function_async_capability(-1), std::invalid_argument);
-    EXPECT_THROW(runtime.get_function_async_capability(3), std::invalid_argument);
-    runtime.set_active_callable_id(18);
-    EXPECT_FALSE(runtime.bind_callable_async_capabilities(api));
-    EXPECT_THROW(runtime.get_function_async_capability(0), std::invalid_argument);
-    runtime.set_active_callable_id(17);
-    ASSERT_TRUE(runtime.bind_callable_async_capabilities(api));
-    const uint64_t second_objects[] = {0x5000};
-    runtime.set_callable_tables(second_objects, 0x6000, 0, 1);
-    EXPECT_THROW(runtime.get_function_async_capability(0), std::invalid_argument);
-    EXPECT_THROW(runtime.get_function_async_capability(2), std::invalid_argument);
-    EXPECT_FALSE(runtime.bind_callable_async_capabilities(api));
-    EXPECT_THROW(runtime.get_function_async_capability(0), std::invalid_argument);
-    view = {first_capabilities, 1};
-    ASSERT_TRUE(runtime.bind_callable_async_capabilities(api));
-    EXPECT_EQ(runtime.get_function_async_capability(0).mode, CoreAsyncMode::SYNCHRONOUS);
+    const uint64_t first_objects[] = {0, 0x1000};
+    const uint64_t second_objects[] = {0, 0x2000};
+    std::vector<CoreInputCacheProof> first(2), second(2);
+    first[1].mode = CoreInputCacheMode::NO_CACHED_READS;
+    second[1].mode = CoreInputCacheMode::SCALAR_RANGES;
+    runtime.set_active_callable_id(7);
+    runtime.set_callable_tables(first_objects, 0x3000, 0, 2);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    bind_registered_input_cache_proofs(runtime, first);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), &first[1]);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(-1), nullptr);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(0), nullptr);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(2), nullptr);
+
     runtime.clear_callable_tables();
-    EXPECT_THROW(runtime.get_function_async_capability(0), std::invalid_argument);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    runtime.set_callable_tables(second_objects, 0x4000, 0, 2);
+    runtime.set_active_callable_id(7);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    bind_registered_input_cache_proofs(runtime, second);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), &second[1]);
+
+    runtime.set_callable_tables(second_objects, 0x4000, 0, 2);
+    bind_registered_input_cache_proofs(runtime, {});
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    bind_registered_input_cache_proofs(runtime, second);
+    runtime.set_active_callable_id(8);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    bind_registered_input_cache_proofs(runtime, second);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), &second[1]);
 }

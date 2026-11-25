@@ -57,7 +57,7 @@ struct DispatchFixture {
         slot = UINT32_MAX;
         for (uint64_t visit = 0; visit <= storage.layout.task_count; ++visit) {
             bool failed = false;
-            scheduler_fill_own_slots(graph.graph(), base(), local(), storage.run_control, level, &failed, &slot);
+            scheduler_find_local_execution(graph.graph(), base(), local(), storage.run_control, level, &failed, &slot);
             if (failed) return false;
             if (slot != UINT32_MAX) return true;
         }
@@ -66,7 +66,7 @@ struct DispatchFixture {
     bool complete(uint32_t slot, uint64_t level = 0) {
         if (local()->execution_at(slot).state != SchedulerDispatchSlotState::READY) return false;
         local()->execution_at(slot).state = SchedulerDispatchSlotState::EXECUTING;
-        return scheduler_complete_own_slot(graph.graph(), base(), local(), storage.run_control, slot, level);
+        return scheduler_complete_lane_execution(graph.graph(), base(), local(), storage.run_control, slot, level);
     }
     SchedulerTaskControl *control(uint32_t task) { return scheduler_task_control_at(base(), local(), task); }
 };
@@ -99,30 +99,40 @@ TEST(SchedulerTokenDispatch, AddChainReleasesSuccessorsBeforeAccountingAndKeepsO
             ASSERT_EQ(f.local()->execution_at(slot).task_ref, task);
             auto stale = f.local()->execution_at(slot).prepared;
             ASSERT_TRUE(f.complete(slot));
+            EXPECT_EQ(
+                f.local()->continuation_task_ref, block == 0 ? static_cast<int64_t>(task) : SCHEDULER_TASK_REF_INVALID
+            );
             EXPECT_FALSE(scheduler_return_prepared_execution(f.base(), f.local()->config.prepared, &stale));
             EXPECT_EQ(value, task * 2 + block + 1);
         }
         EXPECT_EQ(scheduler_completion_remaining(f.control(task)->completion_state), 2u);
         EXPECT_EQ(scheduler_observe_task_completion(first), SchedulerCompletionObservation::DONE);
     }
-    bool progress = false;
-    ASSERT_TRUE(
-        scheduler_service_counter_accounting(f.graph.graph(), f.base(), f.local(), f.storage.run_control, &progress)
-    );
-    EXPECT_TRUE(progress);
+    scheduler_snapshot_counter_completions(f.graph.graph(), f.base(), f.local(), f.storage.run_control);
     EXPECT_TRUE(scheduler_completion_done(f.control(0)->completion_state));
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
-    ASSERT_TRUE(
-        scheduler_service_counter_accounting(f.graph.graph(), f.base(), f.local(), f.storage.run_control, &progress)
-    );
-    EXPECT_FALSE(progress);
     EXPECT_EQ(value, 4u);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     value = 5;
     EXPECT_EQ(scheduler_observe_task_completion(first), SchedulerCompletionObservation::INVALID);
 }
 
-TEST(SchedulerTokenDispatch, AddMixContributionCountsOnlyActiveLanesAtTheExistingReleaseBoundary) {
+TEST(SchedulerTokenDispatch, FixedOwnerReturnDoesNotContinueWhileAnotherOwnerOwesABlock) {
+    DispatchFixture f(1, 2, 6);
+    auto &metadata = f.storage.metadata[0];
+    metadata.flags |= SCHEDULER_TASK_SPMD | SCHEDULER_TASK_FIXED_OWNER;
+    metadata.logical_block_num = 2;
+    ASSERT_TRUE(f.prepare());
+    uint32_t value = 0;
+    bind_counter(f, 0, value, 2, 2);
+    uint32_t slot = UINT32_MAX;
+    ASSERT_TRUE(f.take(slot));
+    ASSERT_EQ(f.local()->execution_at(slot).block_idx, 0u);
+    ASSERT_TRUE(f.complete(slot));
+    EXPECT_EQ(value, 1u);
+    EXPECT_EQ(f.local()->continuation_task_ref, SCHEDULER_TASK_REF_INVALID);
+}
+
+TEST(SchedulerTokenDispatch, AddMixMembersContributeBeforeGroupRetirement) {
     DispatchFixture f(1, 4);
     auto &metadata = f.storage.metadata[0];
     metadata.logical_block_num = 2;
@@ -146,8 +156,23 @@ TEST(SchedulerTokenDispatch, AddMixContributionCountsOnlyActiveLanesAtTheExistin
                 ));
             EXPECT_EQ(value, block * credits_per_block + (async_lane ? 1 : 0));
             EXPECT_EQ(scheduler_completion_counter_observe(*counter), 0);
+            for (uint32_t lane : {1u, 2u}) {
+                SchedulerLocalSlotState member{};
+                member.task_ref = 0;
+                member.block_idx = block;
+                member.subtask_slot = static_cast<uint8_t>(lane);
+                member.cluster_mix = true;
+                EXPECT_EQ(
+                    scheduler_publish_fanout<false>(
+                        f.graph.graph(), f.base(), f.local(), f.storage.run_control, member, 0, nullptr,
+                        async_lane && lane == 2
+                    ),
+                    SchedulerSubtaskFinishResult::PARTIAL
+                );
+                EXPECT_EQ(value, block * credits_per_block + static_cast<uint32_t>(async_lane) + lane);
+            }
             ASSERT_TRUE(
-                scheduler_contribute_mix_group<false>(
+                scheduler_publish_fanout<false>(
                     f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, block, LaneMask::both_aiv()
                 )
             );
@@ -163,8 +188,10 @@ TEST(SchedulerTokenDispatch, CntNotifyCompletionReleasesAllReadersWithoutConsumi
     f.graph.executable(1, 0, {0});
     ASSERT_TRUE(f.prepare());
     uint32_t notification = 0;
-    auto *addresses = scheduler_state_at<uint64_t>(f.base(), f.storage.layout.done_notifications_offset);
-    addresses[0] = reinterpret_cast<uint64_t>(&notification);
+    f.local()->config.completion_counters_offset = f.storage.layout.completion_counters_offset;
+    auto *sources =
+        scheduler_state_at<SchedulerTaskCompletionCounter>(f.base(), f.storage.layout.completion_counters_offset);
+    sources[0] = scheduler_set_completion_source(reinterpret_cast<uint64_t>(&notification));
     const auto source = scheduler_completion_source(f.base(), f.local(), 0);
     ASSERT_EQ(scheduler_observe_task_completion(source), SchedulerCompletionObservation::PENDING);
     uint32_t slot = UINT32_MAX;
@@ -180,33 +207,103 @@ TEST(SchedulerTokenDispatch, CntNotifyCompletionReleasesAllReadersWithoutConsumi
 }
 
 TEST(SchedulerTokenDispatch, CntNotifyWaitKeepsItsAddressAndDoesNotConfirmCanonicalGmState) {
-    DispatchFixture f(2);
-    f.graph.executable(1, 0, {0});
+    DispatchFixture f(3);
+    f.graph.executable(2, 0, {0, 1});
     ASSERT_TRUE(f.prepare());
-    uint32_t notification = 0;
-    auto *addresses = scheduler_state_at<uint64_t>(f.base(), f.storage.layout.done_notifications_offset);
-    addresses[0] = reinterpret_cast<uint64_t>(&notification);
+    uint32_t notification = 0, next_notification = 0;
+    f.local()->config.completion_counters_offset = f.storage.layout.completion_counters_offset;
+    auto *sources =
+        scheduler_state_at<SchedulerTaskCompletionCounter>(f.base(), f.storage.layout.completion_counters_offset);
+    sources[0] = scheduler_set_completion_source(reinterpret_cast<uint64_t>(&notification));
+    sources[1] = scheduler_set_completion_source(reinterpret_cast<uint64_t>(&next_notification));
     SchedulerFaninView fanin{};
-    ASSERT_EQ(scheduler_node_fanin_view(f.graph.graph(), 1, &fanin), SchedulerGraphResult::OK);
+    ASSERT_EQ(scheduler_node_fanin_view(f.graph.graph(), 2, &fanin), SchedulerGraphResult::OK);
     SchedulerFaninWait wait{};
     uint32_t next = 0;
-    bool ready = false;
     ASSERT_TRUE(scheduler_observe_fanin_prefix(
-        f.graph.graph(), f.base(), f.local(), f.storage.run_control, 1, fanin, next, &ready, &wait
+        f.graph.graph(), f.base(), f.local(), f.storage.run_control, 2, fanin, next, &wait
     ));
-    EXPECT_FALSE(ready);
+    EXPECT_LT(next, fanin.count);
     EXPECT_EQ(wait.source.notification, &notification);
     // Poison unrelated proof storage after binding: the saved SRAM source
     // alone authorizes this wait, and the address table is not read twice.
-    addresses[0] = 0;
+    sources[0] = {};
     f.control(0)->completion_state = 0;
     scheduler_notify_done(notification);
     ASSERT_TRUE(scheduler_observe_fanin_prefix(
-        f.graph.graph(), f.base(), f.local(), f.storage.run_control, 1, fanin, next, &ready, &wait
+        f.graph.graph(), f.base(), f.local(), f.storage.run_control, 2, fanin, next, &wait
     ));
-    EXPECT_TRUE(ready);
     EXPECT_EQ(next, 1u);
+    EXPECT_EQ(wait.predecessor, 1);
+    EXPECT_EQ(wait.source.notification, &next_notification);
+    sources[1] = {};
+    scheduler_notify_done(next_notification);
+    ASSERT_TRUE(scheduler_observe_fanin_prefix(
+        f.graph.graph(), f.base(), f.local(), f.storage.run_control, 2, fanin, next, &wait
+    ));
+    EXPECT_EQ(next, fanin.count);
+    EXPECT_EQ(wait.predecessor, SCHEDULER_TASK_REF_INVALID);
     EXPECT_EQ(f.storage.run_control->scheduler_error, 0u);
+}
+
+TEST(SchedulerTokenDispatch, CachedDonePreservesAnOwedMemberAndTheRemainingInput) {
+    DispatchFixture f(3);
+    f.graph.executable(2, 0, {0, 1});
+    ASSERT_TRUE(f.prepare());
+    uint32_t first = 1, second = 0;
+    bind_counter(f, 0, first, 1, 1);
+    bind_counter(f, 1, second, 1, 1);
+    auto *local = f.local();
+    ASSERT_EQ(scheduler_observe_cached_completion(f.base(), local, 0), SchedulerCompletionObservation::DONE);
+    scheduler_remember_task_proof(local, 1, SchedulerTaskProof::SUPPLY_CLOSED);
+    SchedulerFaninView fanin{};
+    ASSERT_EQ(scheduler_node_fanin_view(f.graph.graph(), 2, &fanin), SchedulerGraphResult::OK);
+    SchedulerFaninWait wait{};
+    uint32_t next = 0;
+    const auto poll = [&](int64_t owed) {
+        return scheduler_observe_fanin_prefix(
+            f.graph.graph(), f.base(), local, f.storage.run_control, 2, fanin, next, &wait, owed
+        );
+    };
+    ASSERT_TRUE(poll(0));
+    EXPECT_EQ(next, 0u);
+    EXPECT_EQ(wait.predecessor, 0);
+    ASSERT_TRUE(poll(SCHEDULER_TASK_REF_INVALID));
+    EXPECT_EQ(next, 1u);
+    EXPECT_EQ(wait.predecessor, 1);
+    scheduler_notify_done(second);
+    ASSERT_TRUE(poll(SCHEDULER_TASK_REF_INVALID));
+    EXPECT_EQ(next, fanin.count);
+    EXPECT_EQ(wait.predecessor, SCHEDULER_TASK_REF_INVALID);
+}
+
+TEST(SchedulerTokenDispatch, PendingFaninRetainsTheCounterAddressAndBothBounds) {
+    for (uint32_t value_after_retry : {3u, 5u}) {
+        DispatchFixture f(2);
+        f.graph.executable(1, 0, {0});
+        ASSERT_TRUE(f.prepare());
+        uint32_t value = 1, alternate = 0;
+        bind_counter(f, 0, value, 3, 4);
+        SchedulerFaninView fanin{};
+        ASSERT_EQ(scheduler_node_fanin_view(f.graph.graph(), 1, &fanin), SchedulerGraphResult::OK);
+        SchedulerFaninWait wait{};
+        uint32_t next = 0;
+        auto poll = [&]() {
+            return scheduler_observe_fanin_prefix(
+                f.graph.graph(), f.base(), f.local(), f.storage.run_control, 1, fanin, next, &wait
+            );
+        };
+        ASSERT_TRUE(poll());
+        ASSERT_EQ(next, 0u);
+        // Poison the original descriptor to catch any re-resolution of the pending edge.
+        bind_counter(f, 0, alternate, 1, 8);
+        value = 2;
+        ASSERT_TRUE(poll());
+        EXPECT_EQ(next, 0u);
+        value = value_after_retry;
+        EXPECT_EQ(poll(), value_after_retry == 3);
+        EXPECT_EQ(next, value_after_retry == 3 ? 1u : 0u);
+    }
 }
 
 TEST(SchedulerTokenDispatch, FreshReadyRefillSelectsOneExecutionWithoutAnotherScan) {
@@ -231,42 +328,30 @@ TEST(SchedulerTokenDispatch, FreshReadyRefillSelectsOneExecutionWithoutAnotherSc
 }
 
 TEST(SchedulerTokenDispatch, ReturnReleasesItsSlotAndReportsCompletionExactlyOnce) {
-    for (bool mapped : {false, true}) {
-        SCOPED_TRACE(mapped);
-        DispatchFixture f;
-        uint32_t completed = 0;
-        if (mapped) {
-            f.storage.run_control->run_completed_read_address = reinterpret_cast<uint64_t>(&completed);
-            f.storage.run_control->run_completed_add_address = reinterpret_cast<uint64_t>(&completed);
-        }
-        ASSERT_TRUE(f.prepare());
-        uint32_t slot;
-        ASSERT_TRUE(f.take(slot));
-        EXPECT_EQ(hbg_test_eligible_mask(f.local()), 1u << slot);
-        const auto handle = f.local()->execution_at(slot).prepared;
-        f.local()->execution_at(slot).state = SchedulerDispatchSlotState::EXECUTING;
-        ASSERT_TRUE((scheduler_complete_own_slot<true, true>(
-            f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0
-        )));
-        EXPECT_EQ(f.local()->execution_at(slot).state, SchedulerDispatchSlotState::FREE);
-        EXPECT_TRUE(scheduler_completion_done(f.control(0)->completion_state));
-        EXPECT_EQ(
-            scheduler_prepared_phase(
-                scheduler_prepared_control_at(f.base(), f.local()->config.prepared, handle.execution_index)->state
-            ),
-            SchedulerPreparedPhase::CLAIMED
-        );
-        EXPECT_TRUE(scheduler_prepared_already_returned(f.base(), f.local()->config.prepared, handle));
-        auto stale = handle;
-        EXPECT_FALSE(scheduler_return_prepared_execution(f.base(), f.local()->config.prepared, &stale));
-        EXPECT_FALSE(
-            scheduler_fail_prepared_execution(f.base(), f.local()->config.prepared, f.local()->worker_id(), &stale)
-        );
-        EXPECT_FALSE(scheduler_cancel_unstarted_handle(f.base(), f.local(), &stale));
-        EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
-        EXPECT_FALSE(scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0));
-        EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
-    }
+    DispatchFixture f;
+    ASSERT_TRUE(f.prepare());
+    uint32_t slot;
+    ASSERT_TRUE(f.take(slot));
+    EXPECT_EQ(hbg_test_eligible_mask(f.local()), 1u << slot);
+    const auto handle = f.local()->execution_at(slot).prepared;
+    f.local()->execution_at(slot).state = SchedulerDispatchSlotState::EXECUTING;
+    ASSERT_TRUE(
+        (scheduler_complete_lane_execution<true>(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0))
+    );
+    EXPECT_EQ(f.local()->execution_at(slot).state, SchedulerDispatchSlotState::FREE);
+    EXPECT_TRUE(scheduler_completion_done(f.control(0)->completion_state));
+    EXPECT_EQ(
+        scheduler_prepared_phase(
+            scheduler_prepared_control_at(f.base(), f.local()->config.prepared, handle.execution_index)->state
+        ),
+        SchedulerPreparedPhase::CLAIMED
+    );
+    EXPECT_TRUE(scheduler_prepared_already_returned(f.base(), f.local()->config.prepared, handle));
+    auto stale = handle;
+    EXPECT_FALSE(scheduler_cancel_unstarted_handle(f.base(), f.local(), &stale));
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
+    EXPECT_FALSE(f.take(slot));
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
 }
 
 TEST(SchedulerTokenDispatch, OnlyTheLastOrdinaryReturnUsesTheCanonicalRetirementProof) {
@@ -280,7 +365,7 @@ TEST(SchedulerTokenDispatch, OnlyTheLastOrdinaryReturnUsesTheCanonicalRetirement
         const auto handle = f.local()->execution_at(slot).prepared;
         EXPECT_EQ(f.local()->execution_at(slot).block_idx, block);
         f.local()->execution_at(slot).state = SchedulerDispatchSlotState::EXECUTING;
-        ASSERT_TRUE((scheduler_complete_own_slot<false, true>(
+        ASSERT_TRUE((scheduler_complete_lane_execution<false>(
             f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0
         )));
         const auto raw =
@@ -293,10 +378,10 @@ TEST(SchedulerTokenDispatch, OnlyTheLastOrdinaryReturnUsesTheCanonicalRetirement
         EXPECT_EQ(scheduler_cached_task_proof(f.local(), 0) == SchedulerTaskProof::DONE, block == 1);
     }
     EXPECT_TRUE(scheduler_completion_done(f.control(0)->completion_state));
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
 }
 
-TEST(SchedulerTokenDispatch, InvalidReturnPreservesPreviouslyCompletedWork) {
+TEST(SchedulerTokenDispatch, CancellingReadyWorkPreservesPreviouslyCompletedWork) {
     DispatchFixture f(2);
     ASSERT_TRUE(f.prepare());
     uint32_t slot;
@@ -304,12 +389,9 @@ TEST(SchedulerTokenDispatch, InvalidReturnPreservesPreviouslyCompletedWork) {
     ASSERT_TRUE(f.complete(slot));
     ASSERT_TRUE(f.take(slot));
     ASSERT_EQ(f.local()->execution_at(slot).state, SchedulerDispatchSlotState::READY);
-    EXPECT_FALSE(scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0));
-    EXPECT_EQ(
-        f.storage.run_control->error_site, static_cast<uint64_t>(SchedulerErrorSite::COMPLETION_SLOT_BINDING_INVALID)
-    );
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    ASSERT_TRUE(scheduler_cancel_unstarted_work(f.base(), f.local()));
+    EXPECT_FALSE(f.take(slot));
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     EXPECT_FALSE(scheduler_completion_done(f.control(1)->completion_state));
 }
 
@@ -321,7 +403,7 @@ TEST(SchedulerTokenDispatch, UnprofiledExecutionNeedsNoProfilingStorage) {
     ASSERT_TRUE(f.take(slot));
     ASSERT_TRUE(f.complete(slot));
     EXPECT_EQ(f.local()->profiling, nullptr);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
 }
 
 TEST(SchedulerTokenDispatch, ReusingTheSlotKeepsEachTraceBoundToItsExecution) {
@@ -386,12 +468,12 @@ TEST(SchedulerTokenDispatch, ACorruptLaterCallCannotRewriteAnExistingExecution) 
     ASSERT_EQ(block, 0u);
     token.task_ref = 0;
     token.block_idx = static_cast<uint32_t>(block);
+    token.metadata = f.storage.metadata[token.task_ref];
     token.subtask_slot = 0;
-    token.phase = SchedulerExecutionTokenPhase::TICKETED;
-    token.state = SchedulerDispatchSlotState::FILLING;
+    token.state = SchedulerDispatchSlotState::TICKETED;
     ASSERT_EQ(scheduler_node_fanin_view(f.graph.graph(), 0, &token.fanin), SchedulerGraphResult::OK);
     ASSERT_TRUE(
-        scheduler_execution_token_receive(f.graph.graph(), f.base(), f.local(), f.storage.run_control, token, 0)
+        scheduler_bind_ticketed_execution(f.graph.graph(), f.base(), f.local(), f.storage.run_control, token, 0)
     );
     ASSERT_TRUE(
         scheduler_close_ordinary_supply(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, true, 1, 0)
@@ -432,7 +514,8 @@ TEST(SchedulerTokenDispatch, HostDoneAndConfirmedFaninPrefixDoNotReleaseTheRemai
     SchedulerPreparedHandle predecessor{};
     const uint64_t block = scheduler_gm_fetch_add(f.control(1)->next_block, UINT64_C(1));
     ASSERT_EQ(block, 0u);
-    ASSERT_TRUE(scheduler_acquire_execution_token(f.base(), f.local()->config.prepared, 1, 1, block, 0, &predecessor));
+    ASSERT_TRUE(scheduler_claim_for_execution(f.base(), f.local()->config.prepared, 1, 1, block, 0, &predecessor));
+    ASSERT_TRUE(scheduler_receive_payload(f.base(), f.local()->config.prepared, 1, block, 0, &predecessor));
     ASSERT_EQ(scheduler_prepared_owner(predecessor.claimed_state), 1u);
     ASSERT_TRUE(scheduler_close_ordinary_supply(
         f.graph.graph(), f.base(), f.storage.local_context(&f.storage.contexts[1]), f.storage.run_control, 1, true, 1,
@@ -477,11 +560,12 @@ TEST(SchedulerTokenDispatch, TaskProofDoesNotReleaseAsyncDebtCollidingTasksOrAno
         &completed_supply
     ));
     EXPECT_TRUE(completed_supply);
-    EXPECT_EQ(scheduler_cached_task_proof(completed.local(), 0), SchedulerTaskProof::DONE);
+    EXPECT_EQ(scheduler_cached_task_proof(completed.local(), 0), SchedulerTaskProof::SUPPLY_CLOSED);
     EXPECT_EQ(
         scheduler_observe_cached_completion(completed.base(), completed.local(), 0),
         SchedulerCompletionObservation::DONE
     );
+    EXPECT_EQ(scheduler_cached_task_proof(completed.local(), 0), SchedulerTaskProof::DONE);
 
     DispatchFixture f(SCHEDULER_TASK_PROOF_CACHE_COUNT + 1);
     ASSERT_TRUE(f.prepare());
@@ -530,7 +614,7 @@ TEST(SchedulerTokenDispatch, InvalidFaninCannotGrantExecutionPermission) {
     ASSERT_TRUE(f.take(slot));
     ASSERT_EQ(f.local()->execution_at(slot).task_ref, 0);
     ASSERT_TRUE(f.complete(slot));
-    ASSERT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    ASSERT_EQ(f.storage.completed_gm_records(), 1u);
     bool progress = false;
     EXPECT_FALSE(
         scheduler_refill_execution_tokens(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, &progress)
@@ -540,10 +624,26 @@ TEST(SchedulerTokenDispatch, InvalidFaninCannotGrantExecutionPermission) {
         f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, &slot, &progress
     ));
     EXPECT_EQ(slot, UINT32_MAX);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     EXPECT_EQ(f.control(1)->next_block, 0u);
     EXPECT_FALSE(scheduler_completion_done(f.control(1)->completion_state));
     EXPECT_NE(f.storage.run_control->scheduler_error, 0u);
+}
+
+TEST(SchedulerTokenDispatch, AnEmptySlotObservesWorkerErrorBeforeIssuingOrDraining) {
+    for (bool drained : {false, true}) {
+        DispatchFixture f;
+        ASSERT_TRUE(f.prepare());
+        auto *local = f.local();
+        if (drained) local->issue_cursor = local->config.engine_catalog.count;
+        scheduler_publish_error(f.storage.run_control, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+        bool failed = false;
+        uint32_t selected = UINT32_MAX;
+        scheduler_find_local_execution(f.graph.graph(), f.base(), local, f.storage.run_control, 0, &failed, &selected);
+        EXPECT_TRUE(failed);
+        EXPECT_EQ(selected, UINT32_MAX);
+        EXPECT_EQ(f.control(0)->next_block, 0u);
+    }
 }
 
 TEST(SchedulerTokenDispatch, PredicateFailureSkipsAndMalformedPredicateStopsExecution) {
@@ -560,14 +660,14 @@ TEST(SchedulerTokenDispatch, PredicateFailureSkipsAndMalformedPredicateStopsExec
         EXPECT_EQ(f.take(slot), !malformed);
         if (malformed) {
             EXPECT_EQ(slot, UINT32_MAX);
-            EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 0u);
+            EXPECT_EQ(f.storage.completed_gm_records(), 0u);
             EXPECT_NE(f.storage.run_control->scheduler_error, 0u);
         } else {
             ASSERT_NE(slot, UINT32_MAX);
-            EXPECT_EQ(f.local()->execution_at(slot).predicate, SchedulerPredicateState::FAIL);
+            EXPECT_TRUE(f.local()->execution_at(slot).skip_kernel);
             ASSERT_TRUE(f.complete(slot));
             EXPECT_TRUE(scheduler_completion_done(f.control(0)->completion_state));
-            EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+            EXPECT_EQ(f.storage.completed_gm_records(), 1u);
         }
     }
 }
@@ -737,25 +837,22 @@ TEST(SchedulerPredicate, DistinguishesFailedAndMalformedPredicates) {
 using namespace scheduler_test::gm_mix;
 class SchedulerMix : public ::testing::TestWithParam<LaneMask> {};
 
-void arm_ordinary_mix(GmMixFixture &fixture, uint64_t profiling = 0) {
-    bool armed = false;
-    ASSERT_TRUE(fixture.ordinary_arm(0, 0, &armed));
-    ASSERT_TRUE(armed);
-    for (uint32_t pass = 0; pass < 2; ++pass) {
-        for (uint32_t worker = 0; worker < 3; ++worker) {
-            bool progress = false;
-            ASSERT_TRUE(fixture.ordinary_service(worker, &progress, profiling));
-        }
-    }
-}
-
 TEST_P(SchedulerMix, PayloadAndCompletionTraceFollowEachLogicalSubtask) {
     const auto mask = GetParam();
     GmMixFixture fixture({{1, mask}}, true, 1);
     ASSERT_TRUE(fixture.prepare_calls());
     for (auto *local : fixture.locals)
         local->observed_self_floor = 1;
-    ASSERT_NO_FATAL_FAILURE(arm_ordinary_mix(fixture, 3));
+    bool published = false;
+    ASSERT_TRUE(scheduler_claim_for_execute(
+        fixture.graph.graph(), fixture.base(), fixture.locals[1], fixture.run(), 0, &published
+    ));
+    ASSERT_TRUE(published);
+    for (uint32_t pass = 0; pass < 2; ++pass)
+        for (uint32_t worker = 0; worker < 3; ++worker) {
+            bool advanced = false;
+            ASSERT_TRUE(fixture.ordinary_service(worker, &advanced, 3));
+        }
     auto *block =
         scheduler_state_at<SchedulerProtocolBlockTrace>(fixture.base(), fixture.storage.layout.protocol.blocks_offset);
     auto *records = scheduler_state_at<SchedulerProtocolExecutionTrace>(
@@ -781,9 +878,9 @@ TEST_P(SchedulerMix, PayloadAndCompletionTraceFollowEachLogicalSubtask) {
         auto &staged = local->profiling->executor_trace;
         staged.kernel_start_cycles = 100 + worker;
         staged.kernel_end_cycles = 200 + worker;
-        ASSERT_TRUE(
-            scheduler_complete_own_slot(fixture.graph.graph(), fixture.base(), local, fixture.run(), execution.slot, 3)
-        );
+        ASSERT_TRUE(scheduler_complete_lane_execution(
+            fixture.graph.graph(), fixture.base(), local, fixture.run(), execution.slot, 3
+        ));
         auto *traces =
             scheduler_state_at<SchedulerTaskTrace>(fixture.base(), fixture.storage.layout.trace_cells_offset);
         const auto &trace =
@@ -807,7 +904,9 @@ TEST_P(SchedulerMix, InvalidPreparedCallPublishesNoPayloadOrCompletion) {
     GmMixFixture fixture({{1, GetParam()}}, true, 1);
     ASSERT_TRUE(fixture.prepare_calls());
     bool armed = false;
-    ASSERT_TRUE(fixture.ordinary_arm(0, 0, &armed));
+    ASSERT_TRUE(
+        scheduler_claim_for_execute(fixture.graph.graph(), fixture.base(), fixture.locals[1], fixture.run(), 0, &armed)
+    );
     ASSERT_TRUE(armed);
     const auto *prepared = fixture.locals[0]->config.prepared;
     for (uint64_t index = 0; index < prepared->execution_count; ++index)
@@ -828,7 +927,7 @@ TEST_P(SchedulerMix, InvalidPreparedCallPublishesNoPayloadOrCompletion) {
     ASSERT_EQ(prepared->execution_count, GetParam().count());
     for (uint64_t index = 0; index < prepared->execution_count; ++index)
         EXPECT_EQ(records[index].publication_count, 0u);
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 0u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 0u);
     EXPECT_NE(fixture.run()->scheduler_error, 0u);
     EXPECT_EQ(scheduler_completion_count(fixture.control(0)->completion_state), 0u);
 }

@@ -65,18 +65,41 @@ def test_nested_kernel_in_step_exports_without_double_counting(tmp_path, level, 
 
 
 @pytest.mark.parametrize("level", [2, 3, 4])
-def test_scheduler_view_keeps_block_identity_and_deferred_publisher(tmp_path, level):
-    capture = Capture(runtime="percounter", level=level, scheduler_producer="aicore")
-    capture.task(task_id=7, core_id=0, start=40, end=61, run_epoch=0)
+def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level):
+    capture = Capture(
+        runtime="percounter", level=level, scheduler_producer="aicore", core_types=["aic", "aic", "aiv", "aiv"]
+    )
+    capture.task(task_id=7, core_id=0, start=40, end=55, run_epoch=0)
+    capture.task(task_id=7, core_id=2, start=44, end=62, run_epoch=0)
     raw = capture.build()
     raw["percounter_task_events"] = {
         "dropped": 0,
         "unmatched_deferred_updates": 0,
+        "folded_task_ids": [],
+        "inline_completed_task_ids": [],
+        "range_records": [
+            {
+                "kind": kind,
+                "cycles": cycles,
+                "run_epoch": 0,
+                "worker_id": 0,
+                "cluster_index": 0,
+                "cluster_lane": 0,
+                "range_index": 2,
+                "graph_shell_id": 5,
+                **extra,
+            }
+            for kind, cycles, extra in [
+                ("range_enter_begin", 6, {}),
+                ("graph_ready_observed", 13, {"watermark": 16}),
+                ("range_entered", 15, {}),
+            ]
+        ],
         "records": [
             {
                 "task_id": 7,
-                "block_index": block,
-                "block_count": 2,
+                "block_index": 0,
+                "block_count": 1,
                 "kind": kind,
                 "cycles": cycles,
                 "run_epoch": 0,
@@ -85,22 +108,38 @@ def test_scheduler_view_keeps_block_identity_and_deferred_publisher(tmp_path, le
                 "cluster_lane": lane,
                 **extra,
             }
-            for block, kind, cycles, worker, cluster, lane, extra in [
-                (0, "claim", 10, 0, 0, 0, {}),
-                (0, "ready", 30, 0, 0, 0, {}),
-                (0, "ready", 35, 2, 0, 1, {}),
-                (0, "kernel_end", 55, 0, 0, 0, {"kernel_start_cycles": 40}),
-                (0, "kernel_end", 60, 2, 0, 1, {"kernel_start_cycles": 41}),
-                (0, "defer_registered", 61, 0, 0, 0, {"deferred_group": 4}),
-                (0, "completion_issue", 62, 0, 0, 0, {"contribution": -1}),
-                (0, "completion_issue", 65, 0, 0, 0, {"contribution": 2}),
-                (0, "deferred_completion_issue", 90, 1, 1, 0, {"contribution": 1, "deferred_group": 4}),
-                (1, "claim", 15, 0, 0, 0, {}),
-                (1, "ready", 32, 0, 0, 0, {}),
-                (1, "completion_issue", 70, 3, 0, 2, {"contribution": 1}),
+            for kind, cycles, worker, cluster, lane, extra in [
+                ("row_begin", 16, 0, 0, 0, {}),
+                ("row_begin", 20, 2, 0, 1, {}),
+                ("inputs_ready", 26, 0, 0, 0, {}),
+                ("ready", 30, 0, 0, 0, {}),
+                ("ready", 35, 2, 0, 1, {}),
+                ("kernel_end", 55, 0, 0, 0, dict(dispatch_cycles=32, kernel_start_cycles=40, finish_cycles=58)),
+                ("kernel_end", 62, 2, 0, 1, dict(dispatch_cycles=38, kernel_start_cycles=44, finish_cycles=64)),
+                ("defer_registered", 61, 0, 0, 0, dict(deferred_group=4)),
+                ("local_retired", 64, 0, 0, 0, {}),
+                ("completion_issue", 65, 2, 0, 1, dict(contribution=1)),
+                ("local_retired", 66, 2, 0, 1, {}),
+                ("defer_poll_begin", 70, 1, 1, 0, dict(deferred_group=4, source_worker_id=0)),
+                ("defer_signal_ready", 85, 1, 1, 0, dict(deferred_group=4, source_worker_id=0)),
+                ("deferred_completion_issue", 90, 1, 1, 0, dict(deferred_group=4, source_worker_id=0, contribution=1)),
             ]
         ],
     }
+    raw["aicpu_lifecycle_records"] = [
+        {
+            "aicpu_thread_id": 1,
+            "graph_shell_id": 5,
+            "materialize_start_cycles": 10,
+            "materialize_end_cycles": 20,
+        },
+        {
+            "aicpu_thread_id": 1,
+            "graph_shell_id": 5,
+            "graph_watermark_published_cycles": 12,
+            "watermark": 16,
+        },
+    ]
     path = tmp_path / "raw.json"
     path.write_text(json.dumps(raw))
     data = read_perf_data(path)
@@ -111,28 +150,27 @@ def test_scheduler_view_keeps_block_identity_and_deferred_publisher(tmp_path, le
         scheduler_task_producer="aicore",
         chip_swimlane_level=level,
         percounter_task_events=data["percounter_task_events"],
+        aicpu_lifecycle_records=data["aicpu_lifecycle_records"],
     )
-    view = [e for e in trace["traceEvents"] if e["pid"] == 3]
-    assert any(e["name"] == "process_name" and e["args"]["name"] == "Scheduler View" for e in view)
-    block_0 = [e for e in view if e["ph"] == "i" and e["args"]["block_index"] == 0]
-    assert [e["args"]["kind"] for e in block_0] == [
-        "claim",
-        "ready",
-        "ready",
-        "kernel_end",
-        "kernel_end",
-        "defer_registered",
-        "completion_issue",
-        "completion_issue",
-        "deferred_completion_issue",
-    ]
-    assert {e["tid"] for e in block_0} == {block_0[0]["tid"]}
-    assert block_0[2]["name"].startswith("Ready (V0)")
-    assert block_0[4]["name"].startswith("Kernel end (V0)")
-    assert block_0[6]["name"].startswith("Completion issued -1")
-    assert block_0[-1]["args"]["worker_id"] == 1
-    assert block_0[-1]["args"]["cluster_index"] == 1
-    assert block_0[-1]["ts"] == pytest.approx((90 - 10) * 1e6 / raw["metadata"]["clock_freq_hz"])
-    block_1 = [e for e in view if e["ph"] == "i" and e["args"]["block_index"] == 1]
-    assert [e["args"]["kind"] for e in block_1] == ["claim", "ready", "completion_issue"]
-    assert block_1[0]["tid"] != block_0[0]["tid"]
+    events = trace["traceEvents"]
+    scheduler = [e for e in events if e["pid"] == 3]
+    workers = [e for e in events if e["pid"] == 4 and e["ph"] == "X"]
+    assert len(workers) == 2
+    assert all(e["args"]["block_idx"] == 0 and e["args"]["block_num"] == 1 for e in workers)
+    assert workers[0]["dur"] == pytest.approx(15e6 / raw["metadata"]["clock_freq_hz"])
+    assert sum(e["ph"] == "X" and "Output fence" in e["name"] for e in scheduler) == 2
+    assert all("Kernel execution" not in e["name"] for e in scheduler)
+    ready = [e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "ready"]
+    assert len({e["tid"] for e in ready}) == 2
+    register = next(e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "defer_registered")
+    done = next(e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "deferred_completion_issue")
+    assert register["tid"] != done["tid"]
+    assert done["args"]["source_worker_id"] == register["args"]["worker_id"]
+    assert any(e.get("pid") == 6 and e["ph"] == "X" and e["args"]["graph_shell_id"] == 5 for e in events)
+    assert any(e.get("pid") == 6 and e["name"] == "Graph watermark published" for e in events)
+    published = next(e for e in events if e.get("pid") == 6 and e["name"] == "Graph watermark published")
+    observed = next(
+        e for e in scheduler if e.get("cat") == "percounter_range" and e["args"]["kind"] == "graph_ready_observed"
+    )
+    assert observed["ts"] > published["ts"]
+    assert observed["args"]["watermark"] == 16

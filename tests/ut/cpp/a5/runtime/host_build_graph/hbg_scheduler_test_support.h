@@ -30,6 +30,36 @@
 #include "runtime_types.h"
 #include "task_image_types.h"
 
+// Low-level catalog tests may supply duplicate edges. Compose their decoding and ordering steps here.
+inline bool scheduler_order_task_catalog(
+    const SchedulerGraphAccess &graph, const std::vector<SchedulerTaskMetadata> &metadata,
+    const std::vector<int64_t> &completed, SchedulerTaskCatalogPlan *catalog, std::string *error = nullptr,
+    SchedulerDependencyPlan *dependencies = nullptr, const SchedulerOrdinaryFaninPool *pool = nullptr
+) {
+    SchedulerDependencyPlan temporary;
+    auto &rows = dependencies == nullptr ? temporary : *dependencies;
+    if (pool != nullptr) {
+        for (size_t i = 0; i < metadata.size(); ++i) {
+            if (std::find(completed.begin(), completed.end(), i) != completed.end()) continue;
+            SchedulerFaninView row;
+            if (scheduler_node_fanin_view(graph, i, &row) != SchedulerGraphResult::OK ||
+                !pool->contains(row.global_refs, row.count))
+                return false;
+        }
+    }
+    return scheduler_plan_dependencies(graph, metadata, completed, rows, error) &&
+           scheduler_order_task_catalog(rows, metadata, catalog, error);
+}
+
+inline uint32_t scheduler_execution_token_count(const SchedulerLocalState *local) {
+    return scheduler_has_execution_tokens(local) ? 1U : 0U;
+}
+
+inline bool scheduler_execution_token_has_task(const SchedulerLocalState *local, int64_t ref) {
+    const auto &token = local->execution_tokens[0];
+    return token.task_ref == ref && token.state != SchedulerDispatchSlotState::FREE;
+}
+
 namespace scheduler_test {
 
 inline void protocol_noop_kernel(__gm__ int64_t *) {}
@@ -139,15 +169,21 @@ using GraphBuffer = BasicGraphBuffer<8192>;
 // overrides that context rather than resizing this.
 inline constexpr uint64_t kFixtureCallableCount = 1024;
 
-// Read the same global progress fact as run completion; the GM word is only
-// authoritative when no CntNotify is mapped.
-inline uint64_t resolved_count(SchedulerRunControl *run) {
-    if (run->run_completed_read_address != 0)
-        return scheduler_notify_query(*reinterpret_cast<volatile uint32_t *>(run->run_completed_read_address));
-    return scheduler_gm_query(run->resolved_task_count);
+// Test diagnostics can inspect each GM record without changing production progress.
+inline uint64_t completed_gm_records(const SchedulerTaskControl *controls, uint64_t size) {
+    uint64_t count = 0;
+    for (uint64_t task = 0; task < size; ++task)
+        count += scheduler_completion_done(__atomic_load_n(&controls[task].completion_state, __ATOMIC_ACQUIRE));
+    return count;
 }
 
 struct FixtureStorage {
+    uint64_t completed_gm_records() const {
+        const auto *controls =
+            scheduler_state_at<SchedulerTaskControl>(scheduler_state->base(), layout.task_controls_offset);
+        return scheduler_test::completed_gm_records(controls, layout.task_count);
+    }
+
     explicit FixtureStorage(
         uint64_t task_count, uint64_t workers = 2, uint64_t traces_per_task = 1,
         const SchedulerSpmdRequirements &spmd = {}, bool protocol_profiling = false,
@@ -186,13 +222,13 @@ struct FixtureStorage {
                 static_cast<int32_t>(worker % PLATFORM_CORES_PER_BLOCKDIM == 0 ? CoreType::AIC : CoreType::AIV);
             context.task_controls_offset = layout.task_controls_offset;
             context.task_metadata_offset = layout.task_metadata_offset;
-            context.done_notifications_offset = layout.done_notifications_offset;
 
             context.trace_cells_offset = layout.trace_cells_offset;
             context.worker_contexts_offset = layout.worker_contexts_offset;
             context.graph_summary_offset = layout.graph_summary_offset;
             context.graph_task_count = task_count;
             context.original_task_count = task_count;
+            context.scheduler_state_base_address = reinterpret_cast<uint64_t>(scheduler_state->base());
             context.scheduler_state_bytes = layout.total_size;
             context.runtime_worker_count = workers;
             context.worker_index = worker;
@@ -311,6 +347,8 @@ struct FixtureStorage {
             ->task_catalog_offset = task_catalog_offset;
         const auto bind_catalog = [&](SchedulerLocalState &local) {
             local.config.task_catalog_offset = task_catalog_offset;
+            local.config.engine_catalog =
+                scheduler_task_catalog(scheduler_state->base(), plan.header, local.config.self_core_type);
             local.next_mix_ref = plan.header.first_mix_ref;
         };
         for (auto &local : test_contexts)
@@ -331,12 +369,12 @@ struct FixtureStorage {
             layout.prepared_layout_offset == 0 ?
                 nullptr :
                 scheduler_state_at<SchedulerPreparedLayout>(scheduler_state->base(), layout.prepared_layout_offset);
+        if (config.prepared != nullptr) local->run_epoch = config.prepared->run_epoch;
         auto &graph = test_graphs[context - contexts];
         if (graph.task_count != context->graph_task_count) graph.task_count = context->graph_task_count;
         config.graph = &graph;
         config.task_controls_offset = context->task_controls_offset;
         config.task_metadata_offset = context->task_metadata_offset;
-        config.done_notifications_offset = context->done_notifications_offset;
         config.completion_counters_offset = context->completion_counters_offset;
         config.task_catalog_offset = task_catalog_offset;
         local->profiling->trace_cells_offset = context->trace_cells_offset;
@@ -346,12 +384,19 @@ struct FixtureStorage {
         config.runtime_worker_count = context->runtime_worker_count;
         config.self_lane = 0;
         config.self_core_type = context->core_type == static_cast<int32_t>(CoreType::AIC) ? 0U : 1U;
+        if (task_catalog_offset != 0) {
+            const auto &pool =
+                *scheduler_state_at<SchedulerTaskCatalogHeader>(scheduler_state->base(), task_catalog_offset);
+            config.engine_catalog = scheduler_task_catalog(scheduler_state->base(), pool, config.self_core_type);
+        }
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
             config.worker_ids[lane] = context->cluster_worker_ids[lane];
             if (context->cluster_worker_ids[lane] == context->worker_index) config.self_lane = lane;
         }
         config.worker_ids[config.self_lane] = context->worker_index;
+        config.worker_index = static_cast<int16_t>(context->worker_index);
         config.cluster_count = static_cast<uint16_t>(context->cluster_count);
+        config.cluster_index = static_cast<uint8_t>(context->cluster_index);
         return local;
     }
     std::vector<SchedulerLocalProfilingState> test_profiles;

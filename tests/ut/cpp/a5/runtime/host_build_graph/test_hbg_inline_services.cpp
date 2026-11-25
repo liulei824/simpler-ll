@@ -77,7 +77,7 @@ struct InlineFixture {
         EXPECT_TRUE(scheduler_init_spmd_task_records(base(), storage.layout, 61));
         EXPECT_TRUE(storage.prepare_calls(graph.graph()));
         run()->active_worker_count = workers;
-        run()->expected_task_count = 3;
+
         for (uint32_t worker = 0; worker < workers; ++worker) {
             auto &context = storage.contexts[worker];
             for (uint32_t lane = 0; lane < 3; ++lane)
@@ -109,20 +109,20 @@ struct InlineFixture {
     }
     bool service(uint32_t worker = 1) {
         bool progress = false;
-        return scheduler_service_controls(graph.graph(), base(), locals[worker], run(), 4, &progress);
+        return scheduler_progress_graph_controls(graph.graph(), base(), locals[worker], run(), 4, &progress);
     }
     bool fill(uint32_t worker = 1) {
         if (!service(worker)) return false;
         bool failed = false;
-        scheduler_fill_own_slots(graph.graph(), base(), locals[worker], run(), 4, &failed);
+        scheduler_find_local_execution(graph.graph(), base(), locals[worker], run(), 4, &failed);
         return !failed;
     }
     bool service_until_done(uint32_t task, uint32_t worker = 1) {
         for (uint32_t probe = 0; probe < 2 * graph.graph().task_count; ++probe) {
             if (scheduler_completion_done(scheduler_gm_query(control(task).completion_state))) return true;
-            const uint64_t before = scheduler_test::resolved_count(run());
+            const uint64_t before = storage.completed_gm_records();
             if (!fill(worker)) return false;
-            EXPECT_LE(scheduler_test::resolved_count(run()) - before, SCHEDULER_CONTROL_NODE_BUDGET);
+            EXPECT_LE(storage.completed_gm_records() - before, SCHEDULER_CONTROL_NODE_BUDGET);
             expect_no_dispatch(worker);
         }
         return scheduler_completion_done(scheduler_gm_query(control(task).completion_state));
@@ -130,9 +130,9 @@ struct InlineFixture {
     bool complete(uint32_t worker, uint32_t slot) {
         auto *local = locals[worker];
         bool permit = false;
-        if (!scheduler_can_enter_execution(graph.graph(), base(), local, run(), slot, &permit) || !permit) return false;
+        if (!hbg_test_check_ready_order(graph.graph(), base(), local, run(), slot, &permit) || !permit) return false;
         if (!hbg_test_begin_execution(local, slot)) return false;
-        return scheduler_complete_own_slot(graph.graph(), base(), local, run(), slot, 4);
+        return scheduler_complete_lane_execution(graph.graph(), base(), local, run(), slot, 4);
     }
     void expect_no_dispatch(uint32_t worker) {
         EXPECT_EQ(hbg_test_eligible_mask(locals[worker]), 0u);
@@ -165,14 +165,14 @@ TEST_P(HbgInlineDispatch, CompletesWithoutPayloadSlotGenerationOrKernelTrace) {
         scheduler_completion_task_state(scheduler_gm_query(fixture.control(1).completion_state)),
         static_cast<int64_t>(SchedulerTaskState::DONE)
     );
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 1u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 1u);
     EXPECT_EQ(scheduler_cached_task_proof(local, 1), SchedulerTaskProof::DONE);
     fixture.expect_no_dispatch(1);
     if (!previous.empty()) EXPECT_EQ(std::memcmp(previous.data(), calls, previous.size()), 0);
     EXPECT_EQ(fixture.trace(2).kernel_start_cycles, 123456u);
     EXPECT_EQ(fixture.trace(2).valid, 0u);
     ASSERT_TRUE(fixture.fill());
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 1u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 1u);
 }
 
 INSTANTIATE_TEST_SUITE_P(OrdinaryAndOrdered, HbgInlineDispatch, ::testing::Bool());
@@ -185,7 +185,7 @@ TEST(HbgInlineService, CancellationIsObservedBeforePublishingTaskDone) {
         scheduler_completion_task_state(fixture.control(1).completion_state),
         static_cast<int64_t>(SchedulerTaskState::BLOCKED)
     );
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 0u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 0u);
 }
 
 TEST(HbgInlineService, ProgressesWhileAnUnrelatedMixWaitsForAnotherLane) {
@@ -200,10 +200,11 @@ TEST(HbgInlineService, ProgressesWhileAnUnrelatedMixWaitsForAnotherLane) {
         scheduler_completion_task_state(scheduler_gm_query(fixture.control(0).completion_state)),
         static_cast<int64_t>(SchedulerTaskState::DONE)
     );
-    const auto &group = fixture.locals[1]->cluster_mix;
+    const auto &group = fixture.locals[1]->mix_groups[0];
     EXPECT_EQ(group.task_ref, 0);
-    EXPECT_NE(group.phase, SchedulerGmMixPhase::IDLE);
-    EXPECT_EQ(hbg_test_eligible_mask(fixture.locals[1]), 0u);
+    EXPECT_EQ(group.phase, SchedulerGmMixPhase::RUNNING);
+    EXPECT_EQ(hbg_test_eligible_mask(fixture.locals[1]), UINT32_C(1) << SCHEDULER_CLUSTER_MIX_EXECUTION);
+    EXPECT_EQ(fixture.locals[1]->execution_at(SCHEDULER_CLUSTER_MIX_EXECUTION).task_ref, 0);
     EXPECT_EQ(scheduler_execution_token_count(fixture.locals[1]), 0u);
 }
 
@@ -233,7 +234,7 @@ TEST(HbgInlineService, ConsumerPollingServicesDummyWithoutReportingKernelRefill)
         scheduler_completion_task_state(scheduler_gm_query(fixture.control(1).completion_state)),
         static_cast<int64_t>(SchedulerTaskState::DONE)
     );
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 2u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 2u);
     EXPECT_EQ(fixture.trace(2).valid, 0u);
 }
 
@@ -245,9 +246,9 @@ TEST(HbgInlineService, TwoBlocksThenDummyReleaseTheSuccessorExactlyOnce) {
     ASSERT_EQ(fixture.locals[1]->execution_at(0).task_ref, 0);
     const auto first = fixture.locals[1]->execution_at(0).block_idx;
     ASSERT_LT(first, 2u);
-    ASSERT_EQ(fixture.locals[1]->execution_at(1).state, SchedulerDispatchSlotState::FREE);
+    ASSERT_EQ(scheduler_execution_token_count(fixture.locals[1]), 1u);
     ASSERT_TRUE(fixture.complete(1, 0));
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 0u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 0u);
     EXPECT_NE(
         scheduler_completion_task_state(scheduler_gm_query(fixture.control(1).completion_state)),
         static_cast<int64_t>(SchedulerTaskState::DONE)
@@ -263,7 +264,7 @@ TEST(HbgInlineService, TwoBlocksThenDummyReleaseTheSuccessorExactlyOnce) {
         scheduler_completion_task_state(scheduler_gm_query(fixture.control(1).completion_state)),
         static_cast<int64_t>(SchedulerTaskState::DONE)
     );
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 2u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 2u);
     ASSERT_TRUE(fixture.fill());
     uint32_t successor_slots = 0;
     for (uint32_t slot = 0; slot < SCHEDULER_LOCAL_EXECUTION_COUNT; ++slot) {
@@ -274,7 +275,7 @@ TEST(HbgInlineService, TwoBlocksThenDummyReleaseTheSuccessorExactlyOnce) {
     }
     EXPECT_EQ(successor_slots, 1u);
     ASSERT_TRUE(fixture.fill());
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 3u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 3u);
     EXPECT_EQ(fixture.trace(0).valid, 1u);
     EXPECT_EQ(fixture.trace(1).valid, 1u);
     EXPECT_EQ(fixture.trace(2).valid, 1u);
@@ -286,11 +287,11 @@ TEST(HbgInlineService, AServiceChainCompletesWithinTheBoundedControlSlice) {
     fixture.dependency(1, 0);
     fixture.dependency(2, 1);
     ASSERT_TRUE(fixture.fill());
-    EXPECT_GE(scheduler_test::resolved_count(fixture.run()), 1u);
-    EXPECT_LE(scheduler_test::resolved_count(fixture.run()), SCHEDULER_CONTROL_NODE_BUDGET);
+    EXPECT_GE(fixture.storage.completed_gm_records(), 1u);
+    EXPECT_LE(fixture.storage.completed_gm_records(), SCHEDULER_CONTROL_NODE_BUDGET);
     fixture.expect_no_dispatch(1);
     ASSERT_TRUE(fixture.service_until_done(2));
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 3u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 3u);
     fixture.expect_no_dispatch(1);
 }
 
@@ -304,8 +305,9 @@ TEST(HbgInlineService, HostCompletedServiceDoesNotCompleteAgainOnDevice) {
         fixture.control(1).completion_state,
         scheduler_completion_completed_state(scheduler_completion_total(fixture.control(1).completion_state))
     );
+    const auto before = fixture.storage.completed_gm_records();
     ASSERT_TRUE(fixture.fill());
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 0u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), before);
     fixture.expect_no_dispatch(1);
 }
 
@@ -315,7 +317,7 @@ TEST(HbgInlineService, RepeatedServiceAndInvalidCompletionDoNotAddSuccessfulComp
         if (invalid_state) fixture.control(1).completion_state = 0;
         EXPECT_EQ(fixture.service(), !invalid_state);
         EXPECT_EQ(fixture.service(), !invalid_state);
-        EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), invalid_state ? 0u : 1u);
+        EXPECT_EQ(fixture.storage.completed_gm_records(), invalid_state ? 0u : 1u);
         EXPECT_EQ(scheduler_read_error(fixture.run()) != 0, invalid_state);
         fixture.expect_no_dispatch(1);
     }
@@ -357,7 +359,7 @@ TEST_P(HbgInvalidInlineMetadata, HostRejectsKernelCooperativeAndPredicateShapesW
     const std::vector<SchedulerTaskMetadata> metadata_rows(fixture.storage.metadata, fixture.storage.metadata + 3);
     EXPECT_FALSE(scheduler_plan_task_catalog(metadata_rows, 1, fixture.storage.catalog_begin, &plan));
     EXPECT_EQ(plan.total_size, 123u);
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.run()), 0u);
+    EXPECT_EQ(fixture.storage.completed_gm_records(), 0u);
     EXPECT_FALSE(scheduler_completion_done(fixture.control(1).completion_state));
     fixture.expect_no_dispatch(1);
 }
@@ -377,7 +379,7 @@ TEST(HbgInlineProtocol, RecordsTheLogicalCompletionAndRankWithoutKernelEntry) {
         EXPECT_EQ(done.task_ref, 1);
         EXPECT_EQ(done.run_epoch, 61u);
         EXPECT_EQ(done.worker_index, 1u);
-        EXPECT_EQ(done.order_key, scheduler_order_for(fixture.base(), fixture.locals[1], 1).rank);
+        EXPECT_EQ(done.order_key, scheduler_order_for(fixture.locals[1], 1).rank);
         EXPECT_NE(done.flags & SCHEDULER_TASK_INLINE, 0u);
         EXPECT_EQ(tasks[0].completion.before.sequence, 0u);
         const auto *executions = scheduler_state_at<SchedulerProtocolExecutionTrace>(

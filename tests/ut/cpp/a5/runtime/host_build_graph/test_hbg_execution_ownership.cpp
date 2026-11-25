@@ -24,9 +24,11 @@
 namespace {
 thread_local std::function<void(void *)> receive_observer;
 thread_local std::function<void(void *)> writeback_observer;
+thread_local std::function<void()> writeback_barrier_observer;
 thread_local std::function<void(volatile uint64_t *)> prepared_cas_observer;
 thread_local const volatile void *query_target = nullptr;
 thread_local uint32_t query_count = 0;
+thread_local uint64_t issue_ticks = 0;
 thread_local const volatile uint32_t *notify_target = nullptr;
 thread_local uint32_t notify_count = 0;
 
@@ -82,12 +84,21 @@ void observe_binding_writeback(void *address) {
 
 void observe_binding_writeback(volatile void *address) { observe_binding_writeback(const_cast<void *>(address)); }
 
-class ScopedBindingWritebackObserver {
+void observe_writeback_barrier() {
+    scheduler_cache_barrier();
+    if (writeback_barrier_observer) writeback_barrier_observer();
+}
+
+class ScopedWritebackObserver {
 public:
-    explicit ScopedBindingWritebackObserver(std::function<void(void *)> observer) {
+    explicit ScopedWritebackObserver(std::function<void(void *)> observer, std::function<void()> barrier = {}) {
         writeback_observer = std::move(observer);
+        writeback_barrier_observer = std::move(barrier);
     }
-    ~ScopedBindingWritebackObserver() { writeback_observer = {}; }
+    ~ScopedWritebackObserver() {
+        writeback_observer = {};
+        writeback_barrier_observer = {};
+    }
 };
 
 void observe_receive_cache_line(void *address) {
@@ -110,13 +121,17 @@ public:
 
 #define scheduler_invalidate_cache_line observe_receive_cache_line
 #define scheduler_gm_compare_exchange observe_prepared_cas
+#define scheduler_cache_barrier observe_writeback_barrier
+#define scheduler_writeback_cache_line observe_binding_writeback
 #include "scheduler/scheduler_prepared_execution.h"
 #undef scheduler_gm_compare_exchange
 #undef scheduler_invalidate_cache_line
 
-#define scheduler_writeback_cache_line observe_binding_writeback
 #define scheduler_gm_query observe_query
 #define scheduler_notify_query observe_notify_query
+#define scheduler_cycles() issue_ticks
+#include "scheduler/scheduler_issue.h"
+#undef scheduler_cycles
 #include "hbg_scheduler_test_support.h"
 #include "prepared_execution_plan.h"
 #include "scheduler/scheduler_completion.h"
@@ -125,113 +140,11 @@ public:
 #include "scheduler/scheduler_prepared_execution.h"
 #include "test_hbg_owned_execution.h"
 #undef scheduler_writeback_cache_line
+#undef scheduler_cache_barrier
 #undef scheduler_gm_query
 #undef scheduler_notify_query
 
 namespace {
-
-struct OwnershipFixture {
-    alignas(128) std::array<uint8_t, 2048> bytes{};
-    SchedulerPreparedLayout *prepared;
-
-    OwnershipFixture() {
-        AicoreSchedulerLayout layout{};
-        layout.total_size = bytes.size();
-        layout.task_count = 1;
-        layout.prepared_layout_offset = 64;
-        prepared = scheduler_state_at<SchedulerPreparedLayout>(base(), layout.prepared_layout_offset);
-        *prepared = {17, 1, 1, 128, 256, 512, 384, 1024};
-        scheduler_state_at<SchedulerTaskControl>(base(), prepared->task_controls_offset)->completion_state =
-            scheduler_completion_initial_state(1);
-        *scheduler_state_at<SchedulerExecutionPlan>(base(), prepared->plans_offset) = {0, 1, 1, 1, 1};
-        const uint64_t functions[3]{1, 0, 0};
-        EXPECT_TRUE(scheduler_prepare_host_calls(
-            base(), layout, reinterpret_cast<uint64_t>(base()), 0, functions, 0, nullptr, 0, 0
-        ));
-    }
-
-    void *base() { return bytes.data(); }
-    SchedulerPreparedControl *control() { return scheduler_prepared_control_at(base(), prepared, 0); }
-    bool claim(uint32_t worker, SchedulerPreparedHandle *handle) {
-        return scheduler_acquire_execution_token(base(), prepared, worker, 0, 0, 0, handle);
-    }
-};
-
-TEST(HbgExecutionOwnership, FreshTicketCannotBeConsumedTwiceAndBindingIsReceived) {
-    OwnershipFixture fixture;
-    SchedulerPreparedHandle first{}, duplicate{};
-    std::vector<void *> received;
-    ScopedReceiveObserver observer([&](void *address) {
-        received.push_back(address);
-    });
-    ASSERT_TRUE(fixture.claim(0, &first));
-    auto *binding = scheduler_execution_binding_at(fixture.base(), fixture.prepared, 0);
-    EXPECT_EQ(received, (std::vector<void *>{&binding->local_context, &binding->global_context}));
-    ASSERT_TRUE(fixture.claim(0, &first));
-    EXPECT_EQ(received.size(), 2u);
-    EXPECT_EQ(first.claimed_state, scheduler_prepared_state(SchedulerPreparedPhase::CLAIMED, 0));
-    EXPECT_FALSE(fixture.claim(1, &duplicate));
-    EXPECT_EQ(duplicate.claimed_state, 0u);
-    EXPECT_EQ(fixture.control()->state, first.claimed_state);
-    const auto &call = *scheduler_prepared_call_at(fixture.base(), fixture.prepared, 0);
-    const auto &plan = *scheduler_state_at<SchedulerExecutionPlan>(fixture.base(), fixture.prepared->plans_offset);
-    const uint64_t completed = scheduler_completion_completed_state(1);
-    ASSERT_TRUE(
-        scheduler_prepared_retirement_inferred(first.claimed_state, *fixture.prepared, 0, call, plan, completed)
-    );
-    for (uint32_t bit : {24u, 32u, 63u}) {
-        SchedulerPreparedHandle malformed = first;
-        malformed.claimed_state |= UINT64_C(1) << bit;
-        EXPECT_FALSE(fixture.claim(0, &malformed));
-        EXPECT_FALSE(
-            scheduler_prepared_retirement_inferred(malformed.claimed_state, *fixture.prepared, 0, call, plan, completed)
-        );
-        EXPECT_EQ(fixture.control()->state, first.claimed_state);
-    }
-    EXPECT_TRUE(scheduler_return_prepared_execution(fixture.base(), fixture.prepared, &first));
-    EXPECT_FALSE(fixture.claim(0, &duplicate));
-}
-
-TEST(HbgExecutionOwnership, InvalidCallFailsClosedAfterClaim) {
-    OwnershipFixture fixture;
-    scheduler_prepared_call_at(fixture.base(), fixture.prepared, 0)->run_epoch = 18;
-    SchedulerPreparedHandle owner{};
-    EXPECT_FALSE(fixture.claim(0, &owner));
-    EXPECT_EQ(scheduler_prepared_phase(fixture.control()->state), SchedulerPreparedPhase::FAILED);
-    EXPECT_FALSE(scheduler_return_prepared_execution(fixture.base(), fixture.prepared, &owner));
-}
-
-TEST(HbgExecutionOwnership, TicketOwnedRetirementKeepsExactStateValidation) {
-    OwnershipFixture fixture;
-    SchedulerPreparedHandle owner{};
-    ASSERT_TRUE(scheduler_claim_execution_token<true>(fixture.base(), fixture.prepared, 0, 0, 0, 0, &owner));
-    const auto &call = *scheduler_prepared_call_at(fixture.base(), fixture.prepared, 0);
-    const auto &plan = *scheduler_state_at<SchedulerExecutionPlan>(fixture.base(), fixture.prepared->plans_offset);
-    const uint64_t completed = scheduler_completion_completed_state(1);
-    EXPECT_TRUE(
-        scheduler_prepared_retirement_inferred(owner.claimed_state, *fixture.prepared, 0, call, plan, completed)
-    );
-    for (uint32_t bit : {24u, 26u, 32u, 63u}) {
-        EXPECT_FALSE(scheduler_prepared_retirement_inferred(
-            owner.claimed_state | (UINT64_C(1) << bit), *fixture.prepared, 0, call, plan, completed
-        ));
-    }
-}
-
-TEST(HbgExecutionOwnership, OnlyTheFixedOwnerCanCancelAnUnstartedExecution) {
-    OwnershipFixture fixture;
-    SchedulerPreparedHandle owner{}, duplicate{};
-    ASSERT_TRUE(fixture.claim(0, &owner));
-    const auto stale = owner;
-    EXPECT_FALSE(scheduler_fail_prepared_execution(fixture.base(), fixture.prepared, 1, &owner));
-    EXPECT_EQ(fixture.control()->state, stale.claimed_state);
-    ASSERT_TRUE(scheduler_fail_prepared_execution(fixture.base(), fixture.prepared, 0, &owner));
-    EXPECT_EQ(owner.claimed_state, 0u);
-    EXPECT_EQ(scheduler_prepared_phase(fixture.control()->state), SchedulerPreparedPhase::FAILED);
-    auto returned = stale;
-    EXPECT_FALSE(scheduler_return_prepared_execution(fixture.base(), fixture.prepared, &returned));
-    EXPECT_FALSE(fixture.claim(1, &duplicate));
-}
 
 struct RefillFixture {
     scheduler_test::FixtureStorage storage;
@@ -258,43 +171,32 @@ struct RefillFixture {
     SchedulerTaskControl *control(uint32_t task) {
         return scheduler_state_at<SchedulerTaskControl>(base(), storage.layout.task_controls_offset) + task;
     }
-    void reserve(uint32_t task, uint32_t worker, SchedulerPreparedHandle *handle) {
-        uint32_t block = storage.metadata[task].logical_block_num;
-        bool closes_supply = false;
-        ASSERT_TRUE(scheduler_claim_ordinary_block(
-            graph.graph(), base(), storage.local_context(&storage.contexts[worker]), storage.run_control, task,
-            storage.metadata[task].logical_block_num, &block, &closes_supply
+    void reserve(uint32_t task, uint32_t worker, SchedulerExecutionToken *token) {
+        auto *owner = storage.local_context(&storage.contexts[worker]);
+        const auto blocks = storage.metadata[task].logical_block_num;
+        ASSERT_TRUE(scheduler_claim_ticket(
+            graph.graph(), base(), owner, storage.run_control, task, blocks, &token->block_idx, &token->closes_supply
         ));
-        ASSERT_LT(block, storage.metadata[task].logical_block_num);
-        ASSERT_TRUE(scheduler_acquire_execution_token(base(), local->config.prepared, worker, task, block, 0, handle));
-        ASSERT_TRUE(scheduler_close_ordinary_supply(
-            graph.graph(), base(), storage.local_context(&storage.contexts[worker]), storage.run_control, task,
-            closes_supply, storage.metadata[task].logical_block_num, block
-        ));
+        ASSERT_LT(token->block_idx, blocks);
+        token->task_ref = task;
+        token->metadata = storage.metadata[task];
+        token->subtask_slot = 0;
+        token->state = SchedulerDispatchSlotState::TICKETED;
+        ASSERT_EQ(scheduler_node_fanin_view(graph.graph(), task, &token->fanin), SchedulerGraphResult::OK);
+        ASSERT_TRUE(scheduler_bind_ticketed_execution(graph.graph(), base(), owner, storage.run_control, *token, 0));
     }
-    // Seed a known ownership boundary using the actual ticket and Call claim.
-    // Ordered issuance and subsequent entry remain production operations.
     void own(uint32_t task) {
         auto entry =
             std::find_if(std::begin(local->execution_tokens), std::end(local->execution_tokens), [](auto &token) {
-                return token.phase == SchedulerExecutionTokenPhase::EMPTY;
+                return token.state == SchedulerDispatchSlotState::FREE;
             });
         ASSERT_NE(entry, std::end(local->execution_tokens));
-        ASSERT_NO_FATAL_FAILURE(reserve(task, 0, &entry->prepared));
-        entry->task_ref = task;
-        entry->block_idx =
-            scheduler_prepared_call_at(base(), local->config.prepared, entry->prepared.execution_index)->block_idx;
-        entry->subtask_slot = 0;
-        entry->metadata = scheduler_load_dispatch_metadata(base(), local, task, 0);
-        ASSERT_TRUE(scheduler_task_uses_execution_tokens(entry->metadata.flags));
-        entry->phase = SchedulerExecutionTokenPhase::WAIT_FANIN;
-        entry->state = SchedulerDispatchSlotState::FILLING;
-        ASSERT_EQ(scheduler_node_fanin_view(graph.graph(), task, &entry->fanin), SchedulerGraphResult::OK);
+        ASSERT_NO_FATAL_FAILURE(reserve(task, 0, entry));
     }
     std::set<int64_t> pending_tasks() const {
         std::set<int64_t> tasks;
         for (const auto &token : local->execution_tokens)
-            if (token.phase != SchedulerExecutionTokenPhase::EMPTY) tasks.insert(token.task_ref);
+            if (token.state != SchedulerDispatchSlotState::FREE) tasks.insert(token.task_ref);
         return tasks;
     }
     bool refill(bool *progress) {
@@ -306,14 +208,14 @@ struct RefillFixture {
              ++slice) {
             const auto before = pending_tasks();
             const auto head = local->issue_cursor;
-            const auto task = local->issue_task_ref;
-            const auto fanin = local->issue_next_fanin;
+            const auto task = local->issue_binding.task_ref;
+            const auto fanin = local->issue_binding.next_fanin;
             bool advanced = false;
             ASSERT_TRUE(refill(&advanced));
             ASSERT_TRUE(advanced);
             ASSERT_TRUE(
-                pending_tasks() != before || local->issue_cursor > head || local->issue_task_ref != task ||
-                local->issue_next_fanin > fanin
+                pending_tasks() != before || local->issue_cursor > head || local->issue_binding.task_ref != task ||
+                local->issue_binding.next_fanin > fanin
             );
         }
         ASSERT_EQ(scheduler_execution_token_count(local), count);
@@ -333,9 +235,263 @@ struct RefillFixture {
         );
         auto kernel = reinterpret_cast<void (*)(__gm__ int64_t *)>(call->function_bin_addr);
         kernel(reinterpret_cast<__gm__ int64_t *>(call->args));
-        ASSERT_TRUE(scheduler_complete_own_slot<false>(graph.graph(), base(), executor, storage.run_control, index, 0));
+        ASSERT_TRUE(
+            scheduler_complete_lane_execution<false>(graph.graph(), base(), executor, storage.run_control, index, 0)
+        );
     }
 };
+
+TEST(HbgExecutionOwnership, FreshTicketCannotBeConsumedTwiceAndBindingIsReceived) {
+    RefillFixture fixture(1);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    const auto *prepared = fixture.local->config.prepared;
+    auto *binding = scheduler_execution_binding_at(fixture.base(), prepared, 0);
+    std::vector<void *> received;
+    ScopedReceiveObserver observer([&](void *address) {
+        if (address == &binding->local_context || address == &binding->global_context) received.push_back(address);
+    });
+    bool advanced = false;
+    ASSERT_TRUE(fixture.refill(&advanced));
+    ASSERT_TRUE(advanced);
+    auto &token = fixture.local->execution_tokens[0];
+    ASSERT_EQ(token.state, SchedulerDispatchSlotState::FILLING);
+    ASSERT_TRUE(scheduler_bind_ticketed_execution(
+        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, token, 0
+    ));
+    EXPECT_EQ(received, (std::vector<void *>{&binding->local_context, &binding->global_context}));
+    const auto claimed = scheduler_prepared_state(SchedulerPreparedPhase::CLAIMED, 0) | SCHEDULER_PREPARED_TICKET_OWNED;
+    EXPECT_EQ(token.prepared.claimed_state, claimed);
+    SchedulerPreparedHandle duplicate{};
+    EXPECT_FALSE(scheduler_claim_for_execution(fixture.base(), prepared, 3, 0, 0, 0, &duplicate));
+    EXPECT_EQ(duplicate.claimed_state, 0u);
+    EXPECT_EQ(scheduler_prepared_control_at(fixture.base(), prepared, 0)->state, claimed);
+}
+
+TEST(HbgExecutionOwnership, FlatSingleLaneCallUsesTheValidatedPrefixAndKeepsLargeLayoutsOnThePlan) {
+    RefillFixture fixture(3);
+    fixture.storage.metadata[1].logical_block_num = 2;
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    const auto *layout = fixture.local->config.prepared;
+    auto metadata = fixture.storage.metadata[1];
+    metadata.trace_index_base = 1;
+    SchedulerPreparedHandle handle{};
+    EXPECT_FALSE(scheduler_claim_for_execution(fixture.base(), layout, 0, 1, 1, 1, &handle, &metadata));
+    EXPECT_FALSE(scheduler_claim_for_execution(fixture.base(), layout, 0, 1, 2, 0, &handle, &metadata));
+    ASSERT_TRUE(scheduler_claim_for_execution(fixture.base(), layout, 0, 1, 1, 0, &handle, &metadata));
+    EXPECT_EQ(handle.execution_index, 2u);
+    ASSERT_TRUE(scheduler_claim_for_execution(fixture.base(), layout, 0, 1, 1, 0, &handle, &metadata));
+    metadata.trace_index_base = UINT32_MAX;
+    SchedulerPreparedHandle other{};
+    EXPECT_FALSE(scheduler_claim_for_execution(fixture.base(), layout, 0, 1, 0, 0, &other, &metadata));
+    auto wide = *layout;
+    wide.execution_count = UINT64_C(2) + UINT32_MAX;
+    ASSERT_TRUE(scheduler_claim_for_execution(fixture.base(), &wide, 0, 1, 0, 0, &other, &metadata));
+    EXPECT_EQ(other.execution_index, 1u);
+}
+
+TEST(HbgExecutionOwnership, EntryRefusesWorkerErrorAfterOrdinarySelection) {
+    RefillFixture fixture(1);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    uint32_t selected = UINT32_MAX;
+    bool progress = false;
+    ASSERT_TRUE(scheduler_refill_execution_tokens(
+        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, 0, &progress, nullptr,
+        &selected
+    ));
+    ASSERT_EQ(selected, 0u);
+    fixture.storage.run_control->worker_errors[fixture.local->worker_id()].status =
+        static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
+    EXPECT_FALSE(scheduler_validate_selected_entry(
+        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, selected
+    ));
+}
+
+TEST(HbgExecutionOwnership, CountedReturnFencesTheOwnerWritebackBeforeCredit) {
+    RefillFixture fixture(1);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    ASSERT_NO_FATAL_FAILURE(fixture.own(0));
+    auto *local = fixture.local;
+    uint32_t selected = UINT32_MAX;
+    ASSERT_TRUE(fixture.progress(&selected));
+    ASSERT_EQ(selected, 0u);
+    ASSERT_TRUE(hbg_test_begin_execution(local, selected));
+    auto &token = local->execution_tokens[0];
+    auto *control =
+        scheduler_prepared_control_at(fixture.base(), local->config.prepared, token.prepared.execution_index);
+    uint32_t credits = 0;
+    const auto address = reinterpret_cast<uint64_t>(&credits);
+    local->config.completion_counters_offset = fixture.storage.layout.completion_counters_offset;
+    *scheduler_state_at<SchedulerTaskCompletionCounter>(fixture.base(), local->config.completion_counters_offset) = {
+        address, address, 1, 1
+    };
+    bool cleaned = false;
+    std::vector<uint32_t> credits_at_fence;
+    ScopedWritebackObserver writes(
+        [&](void *line) {
+            if (line == control) cleaned = true;
+        },
+        [&] {
+            if (cleaned) credits_at_fence.push_back(credits);
+        }
+    );
+    ASSERT_TRUE(scheduler_return_prepared_execution<false>(fixture.base(), local->config.prepared, &token.prepared));
+    ASSERT_TRUE(cleaned);
+    EXPECT_TRUE(credits_at_fence.empty());
+    ASSERT_EQ(
+        scheduler_publish_fanout<false>(
+            fixture.graph.graph(), fixture.base(), local, fixture.storage.run_control, token, 0
+        ),
+        SchedulerSubtaskFinishResult::PARTIAL
+    );
+    EXPECT_EQ(credits_at_fence, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(credits, 1u);
+}
+
+TEST(HbgExecutionOwnership, MixLaneReceivesBothWritableBindingLines) {
+    RefillFixture fixture(1, 2);
+    const LaneMask active{true, false, true};
+    fixture.graph.mixed(0, active);
+    auto &metadata = fixture.storage.metadata[0];
+    metadata.active_mask = active;
+    metadata.flags |= SCHEDULER_TASK_MIX;
+    metadata.kernel_ids[2] = 1;
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    auto *prepared = fixture.local->config.prepared;
+    uint64_t index = UINT64_MAX;
+    ASSERT_TRUE(scheduler_prepared_execution_index(fixture.base(), prepared, 0, 0, 2, &index));
+    auto *binding = scheduler_execution_binding_at(fixture.base(), prepared, index);
+    std::vector<void *> received;
+    ScopedReceiveObserver receive([&](void *address) {
+        if (address == &binding->local_context || address == &binding->global_context) received.push_back(address);
+    });
+    SchedulerPreparedHandle handle{};
+    ASSERT_TRUE(scheduler_acquire_group_lane(fixture.base(), prepared, 2, 0, 0, 2, active.raw(), &handle));
+    EXPECT_EQ(handle.function_address, scheduler_prepared_call_at(fixture.base(), prepared, index)->function_bin_addr);
+    EXPECT_EQ(handle.execution_index, index);
+    EXPECT_EQ(received, (std::vector<void *>{&binding->local_context, &binding->global_context}));
+}
+
+TEST(HbgExecutionOwnership, DispatchPublishesBothTraceLinesBeforeCompletionMarksValid) {
+    RefillFixture fixture(1);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    auto *trace = scheduler_state_at<SchedulerTaskTrace>(fixture.base(), fixture.storage.layout.trace_cells_offset);
+    uint32_t slot = UINT32_MAX;
+    bool task_line = false, dispatch_line = false, published_lines = false;
+    {
+        ScopedWritebackObserver writeback(
+            [&](void *address) {
+                if (address == trace) task_line = true;
+                if (address == &trace->dispatch_start_cycles) dispatch_line = true;
+            },
+            [&] {
+                if (task_line && dispatch_line && trace->valid == 0) published_lines = true;
+            }
+        );
+        bool failed = false;
+        scheduler_find_local_execution(
+            fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, 3, &failed, &slot
+        );
+        ASSERT_FALSE(failed);
+    }
+    ASSERT_TRUE(published_lines);
+    ASSERT_LT(slot, SCHEDULER_EXECUTION_TOKEN_COUNT);
+    EXPECT_EQ(trace->valid, 0u);
+    bool permit = false;
+    ASSERT_TRUE(hbg_test_check_ready_order(
+        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, slot, &permit
+    ));
+    ASSERT_TRUE(permit);
+    ASSERT_TRUE(hbg_test_begin_execution(fixture.local, slot));
+    ASSERT_TRUE(scheduler_complete_lane_execution(
+        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, slot, 3
+    ));
+    EXPECT_EQ(trace->valid, 1u);
+}
+
+TEST(HbgExecutionOwnership, InvalidCallFailsClosedAfterClaim) {
+    RefillFixture fixture(1);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    const auto *prepared = fixture.local->config.prepared;
+    ++scheduler_prepared_call_at(fixture.base(), prepared, 0)->run_epoch;
+    bool advanced = false;
+    EXPECT_FALSE(fixture.refill(&advanced));
+    auto &owner = fixture.local->execution_tokens[0].prepared;
+    EXPECT_EQ(scheduler_prepared_phase(owner.claimed_state), SchedulerPreparedPhase::FAILED);
+    EXPECT_EQ(scheduler_prepared_control_at(fixture.base(), prepared, 0)->state, owner.claimed_state);
+    EXPECT_FALSE(scheduler_completion_done(fixture.control(0)->completion_state));
+    EXPECT_TRUE(scheduler_cancel_unstarted_handle(fixture.base(), fixture.local, &owner));
+}
+
+TEST(HbgExecutionOwnership, TicketOwnedRetirementKeepsExactStateValidation) {
+    RefillFixture fixture(1);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    bool advanced = false;
+    ASSERT_TRUE(fixture.refill(&advanced));
+    ASSERT_TRUE(advanced);
+    const auto owner = fixture.local->execution_tokens[0].prepared;
+    const auto *prepared = fixture.local->config.prepared;
+    const auto &call = *scheduler_prepared_call_at(fixture.base(), prepared, 0);
+    const auto &plan = *scheduler_state_at<SchedulerExecutionPlan>(fixture.base(), prepared->plans_offset);
+    uint32_t slot = UINT32_MAX;
+    ASSERT_TRUE(fixture.progress(&slot));
+    ASSERT_NO_FATAL_FAILURE(fixture.execute(slot));
+    const uint64_t completed = fixture.control(0)->completion_state;
+    ASSERT_TRUE(scheduler_prepared_retirement_inferred(owner.claimed_state, *prepared, 0, call, plan, completed));
+    for (uint32_t bit : {24u, 26u, 32u, 63u}) {
+        auto malformed = owner;
+        malformed.claimed_state |= UINT64_C(1) << bit;
+        EXPECT_FALSE(scheduler_claim_for_execution(fixture.base(), prepared, 0, 0, 0, 0, &malformed));
+        EXPECT_FALSE(
+            scheduler_prepared_retirement_inferred(malformed.claimed_state, *prepared, 0, call, plan, completed)
+        );
+    }
+}
+
+TEST(HbgExecutionOwnership, OnlyTheFixedOwnerCanCancelAnUnstartedExecution) {
+    RefillFixture fixture(1);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    bool advanced = false;
+    ASSERT_TRUE(fixture.refill(&advanced));
+    ASSERT_TRUE(advanced);
+    auto &owner = fixture.local->execution_tokens[0].prepared;
+    const auto *record = scheduler_prepared_control_at(fixture.base(), fixture.local->config.prepared, 0);
+    auto stale = owner;
+    auto *peer = fixture.storage.local_context(&fixture.storage.contexts[3]);
+    EXPECT_FALSE(scheduler_cancel_unstarted_handle(fixture.base(), peer, &owner));
+    ASSERT_EQ(record->state, stale.claimed_state);
+    ASSERT_TRUE(scheduler_cancel_unstarted_handle(fixture.base(), fixture.local, &owner));
+    EXPECT_EQ(owner.claimed_state, 0u);
+    EXPECT_EQ(scheduler_prepared_phase(record->state), SchedulerPreparedPhase::FAILED);
+    EXPECT_FALSE(scheduler_cancel_unstarted_handle(fixture.base(), fixture.local, &stale));
+    EXPECT_FALSE(scheduler_completion_done(fixture.control(0)->completion_state));
+}
+
+TEST(HbgExecutionRefill, FullOrdinarySectorReportsShareOneClosedValueWithoutGrantingDone) {
+    RefillFixture fixture(2);
+    fixture.storage.metadata[0].logical_block_num = 2;
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    uint32_t word = 1;
+    auto *control = fixture.control(0);
+    control->supply_address = reinterpret_cast<uint64_t>(&word);
+    control->supply_mask = 6;
+    auto *other = fixture.storage.local_context(&fixture.storage.contexts[3]);
+    auto report = [&](SchedulerLocalState *owner, uint32_t block) {
+        return scheduler_close_ordinary_supply(
+            fixture.graph.graph(), fixture.base(), owner, fixture.storage.run_control, 0, true, 2, block, true
+        );
+    };
+    ASSERT_TRUE(report(fixture.local, 0));
+    EXPECT_EQ(word, 3u);
+    EXPECT_EQ(control->claim_seal, 0u);
+    ASSERT_TRUE(report(other, 1));
+    ASSERT_TRUE(report(fixture.local, 0));
+    EXPECT_EQ(word, 7u);
+    EXPECT_EQ(control->next_block, 2u);
+    EXPECT_EQ(control->claim_seal, 2u);
+    EXPECT_FALSE(scheduler_completion_done(control->completion_state));
+    EXPECT_EQ(other->issue_cursor, 1u);
+    EXPECT_EQ(fixture.local->issue_cursor, 1u);
+}
 
 TEST(HbgExecutionRefill, ContinuationExhaustionIsReusedWithoutAdvancingAnUnsealedHead) {
     RefillFixture fixture(1);
@@ -349,14 +505,14 @@ TEST(HbgExecutionRefill, ContinuationExhaustionIsReusedWithoutAdvancingAnUnseale
         fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, &head, &progress, &snapshot
     ));
     ASSERT_EQ(head, 0);
-    ASSERT_EQ(fixture.local->issue_task_ref, 0);
+    ASSERT_EQ(fixture.local->issue_binding.task_ref, 0);
     fixture.control(0)->next_block = 2;
     fixture.local->continuation_task_ref = 0;
     ScopedQueryObserver observer(&fixture.control(0)->next_block);
-    ASSERT_TRUE(scheduler_try_execution_continuation(
+    ASSERT_TRUE(scheduler_refill_execution_tokens(
         fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, 0, &progress, &snapshot
     ));
-    EXPECT_TRUE(fixture.local->issue_ticket_exhausted);
+    EXPECT_TRUE(fixture.local->issue_binding.ticket_exhausted);
     EXPECT_EQ(query_count, 1u);
     ASSERT_TRUE(scheduler_refill_execution_tokens(
         fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, 0, &progress, &snapshot
@@ -374,7 +530,159 @@ TEST(HbgExecutionRefill, ContinuationExhaustionIsReusedWithoutAdvancingAnUnseale
     EXPECT_EQ(query_count, 1u);
 }
 
-TEST(HbgExecutionRefill, CounterAccountingReusesOnlyAnObservedDoneProof) {
+TEST(HbgExecutionRefill, LaterClaimSkipsOnlyEarlierSealedOrdinaryTasksForAnIdleWorker) {
+    for (const uint16_t blocks : {1u, 2u}) {
+        for (const bool idle : {true, false}) {
+            RefillFixture fixture(4);
+            fixture.storage.metadata[2].logical_block_num = blocks;
+            ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+            auto &catalog = fixture.local->config.engine_catalog;
+            std::vector<SchedulerCatalogEntry> entries(catalog.entries, catalog.entries + catalog.count);
+            entries[0].third_task_blocks = blocks;
+            catalog.entries = entries.data();
+            fixture.control(0)->claim_seal = 1;
+            fixture.control(1)->claim_seal = 1;
+            auto *witness = fixture.control(2);
+            if (blocks == 1) witness->next_block = 1;
+            else witness->claim_sectors[0].next = 1;
+            if (!idle) fixture.local->execution_tokens[0].state = SchedulerDispatchSlotState::FILLING;
+            ScopedQueryObserver first_seal(&fixture.control(0)->claim_seal);
+            bool progress = false;
+            int64_t ref = SCHEDULER_TASK_REF_INVALID;
+            ASSERT_TRUE(scheduler_find_issuable_task(
+                fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, &ref, &progress
+            ));
+            EXPECT_TRUE(progress);
+            EXPECT_EQ(ref, idle ? 2 : SCHEDULER_TASK_REF_INVALID);
+            EXPECT_EQ(fixture.local->issue_cursor, idle ? 2u : 1u);
+            EXPECT_EQ(query_count, idle ? 0u : 1u);
+            EXPECT_EQ(witness->claim_seal, 0u);
+        }
+    }
+}
+
+TEST(HbgExecutionRefill, UnclaimedWitnessLeavesTheFirstDirectoryEntryAvailable) {
+    RefillFixture fixture(3);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    auto &catalog = fixture.local->config.engine_catalog;
+    std::vector<SchedulerCatalogEntry> entries(catalog.entries, catalog.entries + catalog.count);
+    entries.front().third_task_blocks = 1;
+    catalog.entries = entries.data();
+    int64_t ref = SCHEDULER_TASK_REF_INVALID;
+    bool progress = false;
+    ASSERT_TRUE(scheduler_find_issuable_task(
+        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, &ref, &progress
+    ));
+    EXPECT_EQ(ref, 0);
+    EXPECT_EQ(fixture.local->issue_cursor, 0u);
+}
+
+TEST(HbgExecutionRefill, ReusesTheOrderedEntryUntilTheDirectoryIndexChanges) {
+    RefillFixture fixture(3);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    auto &catalog = fixture.local->config.engine_catalog;
+    std::vector<SchedulerCatalogEntry> entries(catalog.entries, catalog.entries + catalog.count);
+    std::swap(entries[0], entries[2]);
+    entries[0].supply_input = SCHEDULER_SUPPLY_STATIC;
+    catalog.entries = entries.data();
+    auto bind = [&](uint32_t index) {
+        return scheduler_bind_issue_entry(
+            fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, index
+        );
+    };
+    auto &binding = fixture.local->issue_binding;
+    ASSERT_TRUE(bind(0));
+    EXPECT_EQ(binding.task_ref, 2);
+    EXPECT_EQ(binding.supply_input, SCHEDULER_SUPPLY_STATIC);
+    binding.fanin_confirmed = true;
+    ASSERT_TRUE(bind(0));
+    EXPECT_TRUE(binding.fanin_confirmed);
+    ASSERT_TRUE(bind(1));
+    EXPECT_EQ(binding.task_ref, 1);
+    EXPECT_EQ(binding.supply_input, entries[1].supply_input);
+    EXPECT_FALSE(binding.fanin_confirmed);
+    EXPECT_FALSE(bind(UINT32_MAX));
+    EXPECT_EQ(binding.catalog_index, 1u);
+}
+
+TEST(HbgExecutionRefill, RechecksOpenSealAtDeadlineAndReadsNewHeadImmediately) {
+    RefillFixture fixture(3);
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+    fixture.local->previous_round_idle = true;
+    const auto graph = fixture.graph.graph();
+    auto &binding = fixture.local->issue_binding;
+    auto bind = [&](uint32_t index) {
+        return scheduler_bind_issue_entry(graph, fixture.base(), fixture.local, fixture.storage.run_control, index);
+    };
+    bool closed = false;
+    auto poll = [&] {
+        return scheduler_task_supply_closed(
+            graph, fixture.base(), fixture.local, fixture.storage.run_control, binding.task_ref, &closed, &binding
+        );
+    };
+    struct ResetClock {
+        ~ResetClock() { issue_ticks = 0; }
+    } reset_clock;
+
+    ASSERT_TRUE(bind(0));
+    ScopedQueryObserver observer(&fixture.control(0)->claim_seal);
+    issue_ticks = 100;
+    ASSERT_TRUE(poll());
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(query_count, 1u);
+    fixture.control(0)->claim_seal = 1;
+    issue_ticks = 599;
+    ASSERT_TRUE(poll());
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(query_count, 1u);
+    issue_ticks = 600;
+    ASSERT_TRUE(poll());
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(query_count, 2u);
+
+    ASSERT_TRUE(bind(1));
+    ASSERT_TRUE(poll());
+    EXPECT_FALSE(closed);
+    fixture.control(1)->claim_seal = 1;
+    fixture.local->previous_round_idle = false;
+    ASSERT_TRUE(poll());
+    EXPECT_TRUE(closed);
+    fixture.local->previous_round_idle = true;
+    ASSERT_TRUE(bind(2));
+    fixture.control(2)->claim_seal = 1;
+    ASSERT_TRUE(poll());
+    EXPECT_TRUE(closed);
+}
+
+TEST(HbgExecutionRefill, ChangedHeadClaimsSuccessorWithoutInheritingContinuationFanin) {
+    RefillFixture fixture(2);
+    fixture.storage.metadata[0].logical_block_num = 2;
+    fixture.storage.metadata[0].flags |= SCHEDULER_TASK_SPMD;
+    fixture.graph.executable(1, 0, {0});
+    ASSERT_NO_FATAL_FAILURE(fixture.initialize());
+
+    bool advanced = false;
+    ASSERT_TRUE(fixture.refill(&advanced));
+    uint32_t slot = UINT32_MAX;
+    ASSERT_TRUE(fixture.progress(&slot));
+    ASSERT_LT(slot, SCHEDULER_EXECUTION_TOKEN_COUNT);
+    SchedulerExecutionToken other{};
+    ASSERT_NO_FATAL_FAILURE(fixture.reserve(0, 3, &other));
+    ASSERT_NO_FATAL_FAILURE(fixture.execute(slot));
+    ASSERT_EQ(fixture.local->continuation_task_ref, 0);
+
+    bool failed = false;
+    EXPECT_TRUE(scheduler_find_local_execution(
+        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, 0, &failed, &slot
+    ));
+    EXPECT_FALSE(failed);
+    EXPECT_EQ(slot, UINT32_MAX);
+    EXPECT_TRUE(scheduler_execution_token_has_task(fixture.local, 1));
+    EXPECT_EQ(fixture.local->execution_tokens[0].next_fanin, 0u);
+    EXPECT_FALSE(scheduler_completion_done(fixture.control(0)->completion_state));
+}
+
+TEST(HbgExecutionRefill, RetirementSnapshotReadsTheCounterWithoutPublishingProgress) {
     RefillFixture fixture(1);
     ASSERT_NO_FATAL_FAILURE(fixture.initialize());
     uint32_t value = 0;
@@ -385,30 +693,17 @@ TEST(HbgExecutionRefill, CounterAccountingReusesOnlyAnObservedDoneProof) {
     fixture.local->config.completion_counters_offset = fixture.storage.layout.completion_counters_offset;
     scheduler_remember_task_proof(fixture.local, 0, SchedulerTaskProof::SUPPLY_CLOSED);
     ScopedNotifyObserver observer(&value);
-    bool progress = false;
-    ASSERT_TRUE(scheduler_service_counter_accounting(
-        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, &progress
-    ));
-    EXPECT_FALSE(progress);
+    scheduler_snapshot_counter_completions(
+        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control
+    );
     EXPECT_EQ(notify_count, 1u);
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.storage.run_control), 0u);
+    EXPECT_FALSE(scheduler_completion_done(fixture.control(0)->completion_state));
     value = 1;
-    EXPECT_EQ(
-        scheduler_observe_cached_completion(fixture.base(), fixture.local, 0), SchedulerCompletionObservation::DONE
+    scheduler_snapshot_counter_completions(
+        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control
     );
     EXPECT_EQ(notify_count, 2u);
-    ASSERT_TRUE(scheduler_service_counter_accounting(
-        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, &progress
-    ));
-    EXPECT_TRUE(progress);
-    EXPECT_EQ(notify_count, 2u);
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.storage.run_control), 1u);
     EXPECT_TRUE(scheduler_completion_done(fixture.control(0)->completion_state));
-    ASSERT_TRUE(scheduler_service_counter_accounting(
-        fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, &progress
-    ));
-    EXPECT_FALSE(progress);
-    EXPECT_EQ(scheduler_test::resolved_count(fixture.storage.run_control), 1u);
 }
 
 TEST(HbgExecutionRefill, TicketOwnerKeepsLifecycleWithoutASecondOwnershipAtomic) {
@@ -433,7 +728,7 @@ TEST(HbgExecutionRefill, TicketOwnerKeepsLifecycleWithoutASecondOwnershipAtomic)
             auto stale = fixture.local->execution_tokens[0].prepared;
             ASSERT_TRUE(scheduler_cancel_unstarted_work(fixture.base(), fixture.local));
             EXPECT_EQ(scheduler_prepared_phase(record->state), SchedulerPreparedPhase::FAILED);
-            EXPECT_FALSE(scheduler_fail_prepared_execution(fixture.base(), fixture.local->config.prepared, 0, &stale));
+            EXPECT_FALSE(scheduler_cancel_unstarted_handle(fixture.base(), fixture.local, &stale));
         } else {
             uint32_t slot = UINT32_MAX;
             ASSERT_TRUE(fixture.progress(&slot));
@@ -465,7 +760,7 @@ TEST(HbgExecutionRefill, LastClaimOpensSuccessorPreparationBeforeReceivingItsPay
             if (address != &binding->local_context || observations != 0) return;
             ++observations;
             EXPECT_EQ(fixture.control(0)->claim_seal, 1u);
-            EXPECT_EQ(fixture.local->execution_tokens[0].phase, SchedulerExecutionTokenPhase::TICKETED);
+            EXPECT_EQ(fixture.local->execution_tokens[0].state, SchedulerDispatchSlotState::TICKETED);
             EXPECT_EQ(
                 scheduler_prepared_phase(fixture.local->execution_tokens[0].prepared.claimed_state),
                 SchedulerPreparedPhase::CLAIMED
@@ -477,7 +772,7 @@ TEST(HbgExecutionRefill, LastClaimOpensSuccessorPreparationBeforeReceivingItsPay
             EXPECT_TRUE(progress);
             EXPECT_EQ(fixture.control(1)->next_block, 1u);
             EXPECT_EQ(peer->execution_tokens[0].task_ref, 1);
-            EXPECT_EQ(peer->execution_tokens[0].phase, SchedulerExecutionTokenPhase::WAIT_FANIN);
+            EXPECT_EQ(peer->execution_tokens[0].state, SchedulerDispatchSlotState::FILLING);
             EXPECT_EQ(peer->execution_tokens[0].next_fanin, 0u);
             EXPECT_EQ(hbg_test_eligible_mask(peer), 0u);
             EXPECT_FALSE(scheduler_completion_done(fixture.control(0)->completion_state));
@@ -508,11 +803,11 @@ TEST(HbgExecutionRefill, LastClaimOpensSuccessorPreparationBeforeReceivingItsPay
     }
 }
 
-TEST(HbgExecutionRefill, WaitingTokenWritesItsBindingOnceAfterAllPredecessorsComplete) {
+TEST(HbgExecutionRefill, WaitingTokenUsesTheHostBindingWhenAllPredecessorsComplete) {
     RefillFixture fixture(3);
     fixture.graph.executable(2, 0, {0, 1});
     ASSERT_NO_FATAL_FAILURE(fixture.initialize());
-    SchedulerPreparedHandle producers[2]{};
+    SchedulerExecutionToken producers[2]{};
     for (uint32_t task = 0; task < 2; ++task)
         ASSERT_NO_FATAL_FAILURE(fixture.reserve(task, 3, &producers[task]));
     uint64_t index = UINT64_MAX;
@@ -520,7 +815,7 @@ TEST(HbgExecutionRefill, WaitingTokenWritesItsBindingOnceAfterAllPredecessorsCom
     auto *binding = scheduler_execution_binding_at(fixture.base(), fixture.local->config.prepared, index);
     uint32_t writebacks = 0;
     uint32_t local_writebacks = 0;
-    ScopedBindingWritebackObserver observer([&](void *address) {
+    ScopedWritebackObserver observer([&](void *address) {
         if (address == &binding->global_context) ++writebacks;
         if (address == &binding->local_context) ++local_writebacks;
     });
@@ -545,7 +840,7 @@ TEST(HbgExecutionRefill, WaitingTokenWritesItsBindingOnceAfterAllPredecessorsCom
     ASSERT_TRUE(fixture.progress(&slot));
     ASSERT_LT(slot, SCHEDULER_LOCAL_EXECUTION_COUNT);
     EXPECT_EQ(fixture.local->execution_at(slot).task_ref, 2);
-    EXPECT_EQ(writebacks, 1u);
+    EXPECT_EQ(writebacks, 0u);
     EXPECT_EQ(local_writebacks, 0u);
     ASSERT_NO_FATAL_FAILURE(fixture.execute(slot));
     EXPECT_EQ(scheduler_execution_token_count(fixture.local), 0u);
@@ -578,7 +873,7 @@ TEST(HbgExecutionRefill, AWorkerCannotSkipTheUnissuedRemainderOfItsCurrentTask) 
     ));
     EXPECT_EQ(head, 0);
     EXPECT_EQ(fixture.local->issue_cursor, 0u);
-    SchedulerPreparedHandle peer{};
+    SchedulerExecutionToken peer{};
     ASSERT_NO_FATAL_FAILURE(fixture.reserve(0, 3, &peer));
     ASSERT_TRUE(scheduler_issue_head(
         fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, &head, &progress
@@ -601,10 +896,24 @@ TEST(HbgExecutionRefill, FullWaitingWindowKeepsEveryOwnerUntilTheProducerComplet
     for (uint32_t task = 1; task < 6; ++task)
         fixture.graph.executable(task, 0, {0});
     ASSERT_NO_FATAL_FAILURE(fixture.initialize());
-    SchedulerPreparedHandle producer{};
-    ASSERT_NO_FATAL_FAILURE(fixture.reserve(0, 3, &producer));
+    auto *peer = fixture.storage.local_context(&fixture.storage.contexts[3]);
+    bool failed = false;
+    uint32_t producer_slot = UINT32_MAX;
+    ASSERT_TRUE(scheduler_find_local_execution(
+        fixture.graph.graph(), fixture.base(), peer, fixture.storage.run_control, 0, &failed, &producer_slot
+    ));
+    ASSERT_FALSE(failed);
+    ASSERT_LT(producer_slot, SCHEDULER_EXECUTION_TOKEN_COUNT);
+    uint32_t slot = UINT32_MAX;
+    for (uint32_t pass = 0;
+         pass < 12 && scheduler_execution_token_count(fixture.local) < SCHEDULER_EXECUTION_TOKEN_COUNT; ++pass) {
+        scheduler_find_local_execution(
+            fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, 0, &failed, &slot
+        );
+        ASSERT_FALSE(failed);
+        ASSERT_EQ(slot, UINT32_MAX);
+    }
     bool advanced = false;
-    ASSERT_NO_FATAL_FAILURE(fixture.fill_window(SCHEDULER_EXECUTION_TOKEN_COUNT));
     ASSERT_EQ(fixture.pending_tasks(), expected_window_tasks(1));
     std::array<SchedulerPreparedHandle, SCHEDULER_EXECUTION_TOKEN_COUNT> held{};
     for (uint32_t index = 0; index < held.size(); ++index)
@@ -612,7 +921,6 @@ TEST(HbgExecutionRefill, FullWaitingWindowKeepsEveryOwnerUntilTheProducerComplet
     ASSERT_TRUE(fixture.refill(&advanced));
     EXPECT_FALSE(advanced);
     EXPECT_EQ(fixture.control(SCHEDULER_EXECUTION_TOKEN_COUNT + 1)->next_block, 0u);
-    uint32_t slot = UINT32_MAX;
     ASSERT_TRUE(fixture.progress(&slot));
     EXPECT_EQ(slot, UINT32_MAX);
     for (uint32_t index = 0; index < held.size(); ++index) {
@@ -621,18 +929,16 @@ TEST(HbgExecutionRefill, FullWaitingWindowKeepsEveryOwnerUntilTheProducerComplet
         EXPECT_EQ(current.claimed_state, held[index].claimed_state);
         EXPECT_EQ(scheduler_prepared_owner(current.claimed_state), 0u);
     }
-    auto *peer = fixture.storage.local_context(&fixture.storage.contexts[3]);
-    auto &pending = peer->execution_at(0);
-    pending.prepared = producer;
-    pending.task_ref = 0;
-    pending.subtask_slot = 0;
-    pending.block_idx = 0;
-
-    pending.predicate = SchedulerPredicateState::PASS;
-    pending.state = SchedulerDispatchSlotState::READY;
-    ASSERT_NO_FATAL_FAILURE(fixture.execute(0, peer));
+    ASSERT_NO_FATAL_FAILURE(fixture.execute(producer_slot, peer));
     ASSERT_TRUE(fixture.progress(&slot));
     ASSERT_LT(slot, SCHEDULER_LOCAL_EXECUTION_COUNT);
+    if constexpr (SCHEDULER_EXECUTION_TOKEN_COUNT > 1) {
+        const uint32_t first = slot;
+        ASSERT_TRUE(fixture.progress(&slot));
+        ASSERT_LT(slot, SCHEDULER_EXECUTION_TOKEN_COUNT);
+        EXPECT_NE(slot, first);
+        EXPECT_EQ(fixture.local->execution_at(slot).prepared.execution_index, held[slot].execution_index);
+    }
     EXPECT_EQ(scheduler_prepared_owner(fixture.local->execution_at(slot).prepared.claimed_state), 0u);
     ASSERT_NO_FATAL_FAILURE(fixture.execute(slot));
     EXPECT_EQ(scheduler_execution_token_count(fixture.local), SCHEDULER_EXECUTION_TOKEN_COUNT - 1);
@@ -678,7 +984,7 @@ TEST(HbgExecutionRefill, IndependentClaimSectorsAssignEveryBlockExactlyOnce) {
                 for (;;) {
                     uint32_t block = count;
                     bool closes = false;
-                    ASSERT_TRUE(scheduler_claim_ordinary_block(
+                    ASSERT_TRUE(scheduler_claim_ticket(
                         fixture.graph.graph(), fixture.base(), locals[worker], fixture.storage.run_control, 0, count,
                         &block, &closes
                     ));
@@ -725,7 +1031,7 @@ TEST(HbgExecutionRefill, ReturnedSpmdContinuesBeforeCollectingUnreadyTasks) {
 
     bool failed = false;
     slot = UINT32_MAX;
-    scheduler_fill_own_slots<false>(
+    scheduler_find_local_execution<false>(
         fixture.graph.graph(), fixture.base(), fixture.local, fixture.storage.run_control, 0, &failed, &slot
     );
     ASSERT_FALSE(failed);
@@ -738,7 +1044,7 @@ TEST(HbgExecutionRefill, ReturnedSpmdContinuesBeforeCollectingUnreadyTasks) {
 TEST(HbgExecutionRefill, SkipsExhaustedEntriesAndReturnsAsSoonAsAReadyTicketIsFound) {
     RefillFixture fixture(6);
     ASSERT_NO_FATAL_FAILURE(fixture.initialize());
-    std::array<SchedulerPreparedHandle, 3> other_core{};
+    std::array<SchedulerExecutionToken, 3> other_core{};
     for (uint32_t task = 0; task < other_core.size(); ++task)
         ASSERT_NO_FATAL_FAILURE(fixture.reserve(task, 3, &other_core[task]));
     bool progress = false;

@@ -170,8 +170,11 @@ run.
 
 Every AICore reports its physical identity and the current launch epoch before
 waiting for the AICPU. AICPU threads discover disjoint worker partitions; the
-leader checks topology and configures the per-worker contexts. GM READY publishes
-the contexts. Workers bootstrap their graph partitions while the execution gate
+leader checks topology and configures the per-worker contexts. With a leased
+CntNotify, each worker samples the READY word before reporting. After accepting
+all reports, the leader toggles that word once to publish the configured contexts.
+A worker observes the change before accessing its entry in the context array.
+Without the lease the AICPU publishes context addresses and READY per worker in GM. Workers bootstrap their graph partitions while the execution gate
 remains closed; AICPU opens the DATA_MAIN_BASE gate only after bootstrap succeeds.
 
 A5 HBG accepts only resident modes 1/2. An invalid mode, null or misaligned
@@ -372,33 +375,40 @@ TensorMap maps tensor regions to producer task IDs. For every task:
 4. Each producer tracks its highest consumer local ID for completion metadata.
 
 The compact task payload stores original top-level fanins. Native Graph access
-maps them through `completion_refs`; child fanins use Definition-local indices,
-and roots depend on ENTER. EXIT depends on every sink. The canonical producer
+maps them through `completion_refs`. Each shared Definition child plan holds
+the start and count of its fanin indices. A MIX member resolves its instance
+once and uses that same node to receive its argument ranges. Roots depend on ENTER. EXIT depends on every sink. The canonical producer
 completion gate is the readiness proof for executable and control consumers.
 
 ## 6. Bootstrap and Dependencies
 
 Host validates cooperative task shapes and residency limits before publishing
-their epoch, member count and INITIALIZED admission state. After READY acquire,
+the epoch, participation masks and cooperative ranks. After READY acquire,
 each worker validates its context, graph view, epoch, prepared layout, immutable
 engine catalog and topology. No Graph child argument binding runs on the device:
 Host has already published those arguments and Calls.
 
-Each cluster has a run-initialized 128-byte atomic-only GM gate. When the graph
-uses MIX, its AIC clears the local signal and publishes INIT; AIV lanes confirm
-INIT before touching that signal. Without MIX, Host seeds INIT and the AIC does
-not overwrite it. Workers initialize two FREE local slots, service bounded
-control-node scans and prepare their first executions. Each AIV publishes its
-DONE bit once; after its own successful first fill, the AIC confirms both bits
-and contributes three workers to the global bootstrap count. The final cluster
-publishes `bootstrap_complete`; AICPU then opens the DMB launch gate. A failed
+For MIX, AICPU clears a run-scoped INIT bitmap before publishing the worker
+contexts. After clearing its cluster's SSBUF and executing the publication
+barrier, AIV0 sets its cluster bit. AIC and AIV1 observe that bit and execute
+the receive barrier before using SSBUF. Each cluster's isolated 128-byte GM
+word tracks the subsequent DONE reports. Host seeds its INIT bit as the base
+for that accumulation. If the optional INIT bitmap is unavailable, AIV0
+publishes INIT through the GM word and its peers confirm it there. Graphs
+without MIX use the preseeded GM word. Each worker services bounded control-node scans and prepares its
+first execution. AIC and AIV1 then publish their respective DONE bits. Once
+AIV0 confirms both bits and completes its own fill, it sets its cluster bit in
+a run-scoped CntNotify. AICPU clears this word before publishing any worker
+context and opens the DMB launch gate after observing the full participation
+mask. Launches without a mapped word use the GM arrival count and final
+`bootstrap_complete` publication. A failed
 lane contributes no success, and no kernel may enter before this gate opens.
 
 ENTER, EXIT and inline control nodes use bounded scans rather than a ready inbox.
 A worker reads each producer's canonical gate and advances only a positive fanin
 prefix. When every producer is DONE, a unique CAS changes the control node's
 completion gate from its initial state to its completed state. Only the winner
-adds a pending logical completion. There is no control-side fanout/remaining or
+reports the logical completion. There is no control-side fanout/remaining or
 wake-list notification path in this protocol.
 
 ## 7. Discovery, Dispatch and Completion
@@ -410,45 +420,137 @@ The Host builds a 16-byte `SchedulerExecutionPlan` for every node and one
 names its function, epoch, node, block, lane and complete argument vector.
 Tensor arguments are GM descriptor addresses; scalar arguments are value bits.
 `args[48]` and `args[49]` name the execution's 128-byte binding, containing its
-LocalContext and GlobalContext on separate cache lines. Calls and bindings have
-execution lifetime, independently of the worker's two private dispatch slots.
+LocalContext and GlobalContext on separate cache lines. The 50 argument words
+end at byte 464. Three 16-byte cache-line spans fill bytes 464–511, which
+were alignment padding. The Call stride remains 512 bytes. Calls and bindings have
+execution lifetime and remain valid through retirement of the owning slot.
 
-Each execution has a 128-byte atomic-control sector. Phase and fixed owner
-share one atomic state word. Fresh Calls start BUILT. A successful
-block ticket and BUILT-to-CLAIMED CAS grant one worker the execution token;
-Call acquisition observes and validates the immutable Call and binding. The
+Each execution has a 128-byte control record initialized to BUILT. Its state
+identifies the fixed owner and the execution phase. An ordinary block claim
+fixes the worker. For MIX, the proxy's block claim and stable SSBUF generation
+identify one worker per active lane. Each worker validates its Call and binding. The
 claim alone grants no permission to consume business input data.
-Call acquisition completes in the same bounded invocation; it has no pending-build
-result or separate binding-ready bit. Cooperative preparation requires an explicit
+The worker receives its Host-prepared Call in the same invocation. Cooperative preparation requires an explicit
 lane and rejects predicates; ordinary execution tokens retain predicate evaluation.
 
-The Host orders tasks by Kahn generation, descending bottom level, then stable
-node identity. The AIC/MIX and AIV catalogs project that order into two shared
-issuance heads. A head advances after every block has an owner; cooperative
-work also requires its member claim seal. Cross-engine issuance predecessors
-must have supplied their blocks before the consumer can claim space. Data
-completion dependencies still gate execution independently of issuance order.
+When a MIX member first accepts a descriptor, it validates the task and caches
+the sync-start flag, async-input flag and required issue floor for its lane.
+The member reuses those values while waiting for admission. Fanin completion
+and the current issue floor are still checked before execution.
 
-A core has four execution-token positions and two 40-byte dispatch slots.
-Dispatch and protocol publication pass the existing core-local slot index directly;
-ownership remains in the prepared execution state.
-A token may remain WAIT_FANIN while caching a confirmed positive producer prefix.
-Its private phases are EMPTY, TICKETED and WAIT_FANIN; acquisition yields no
-intermediate phase to another scheduler iteration.
-It owns a concrete execution but occupies no business slot. Each core owns at
-most one ordinary block of the same task. A full token window retains all four
-responsibilities and revisits their dependencies; no other core can reclaim a
-blocked execution. Ownership remains fixed through return or explicit failure.
-An unmet deferred completion condition is separate from these tokens: the
-kernel returns and frees its dispatch slot while CHECK revisits the condition
-in the shared async directory.
+The Host first orders tasks by Kahn generation, descending bottom level and
+node identity. Flat graphs with zero deferred groups, zero device control
+nodes and no predicates are eligible for a local change to this order. For
+each wide SPMD task S, the Host estimates how many AICs and AIVs can run
+its blocks concurrently. For MIX, it caps the block count at the cluster count
+before multiplying by the number of compute lanes of each type. On 32 clusters,
+a multi-wave 1C1V task can use at most 32 AIVs. A pure AIV task can use both
+vector workers per cluster, up to 64 AIVs. S may be pure or MIX and may request
+sync-start.
+Each narrow task B considers only the next S needing at least half the workers
+on B's engine. An intervening MIX or sync-start task ends the search. If B
+and that nearest S fit together, B keeps its position and the search stops
+there, even if a wider task follows. If several tasks qualify for S, the Host
+moves the nearest B in the original order to the position immediately after S.
 
-After fanin completes, a token transfers into a FREE slot as READY. Graph
-argument descriptors are observed, and predicates are evaluated under their
-supported single-block/lane shape. A false predicate skips the function while
-retaining normal execution-return obligations. A direct execution path or the
-local ready mask/head selects the next slot. The final shared admission,
-cluster/MIX and epoch checks remain required before READY becomes EXECUTING.
+B must be an ordinary pure task on that engine, request fewer than half its
+workers and have no sync-start requirement. Their combined demand must exceed
+the engine's capacity, S must have a greater bottom level, and the two original
+generations must differ by at most one. B cannot pass a direct successor.
+Each S moves at most one B, and each B can move only once. Cooperative tasks
+retain their relative order. The Host verifies that each producer still
+precedes its consumer before rebuilding the per-lane issue floors.
+
+The smaller bottom level of B is a structural proxy for flexibility. For
+offline validation, compare traces with the same input shapes, kernels and
+block configuration. Measure the gap from B's last block completion to the
+earliest start of any direct successor, using the end of the measured run for
+a sink. For S, compare the earliest and latest block entries and completions
+and inspect the intervals during which the tasks overlap on the same engine.
+The observed gap can include waits for cores, other inputs and scheduling.
+It does not establish how far B can safely move in time. Host binding uses
+the static graph and resource demands.
+
+A synchronous kernel completes on return and may signal another rank. A kernel
+that needs a signal from another rank must declare deferred completion and
+register its wait. Local pipeline waits and synchronization among blocks in a
+sync-start cohort follow their existing protocols.
+
+The pure-AIC catalog and the AIV catalog (which includes MIX)
+project that order onto the two engines. Each worker advances its private
+cursor after confirming that the current task has supplied all its blocks.
+Cross-engine predecessors must also have closed their supply before a consumer
+can claim a block. The producer's completion gate separately controls when
+the consumer can execute. For a dynamically distributed flat executable task without a predicate,
+the last valid block claim publishes `claim_seal == logical_block_num`.
+This seal proves all ordinary or MIX blocks have owners, so the supply check
+can advance the catalog without loading DONE. Native Graph nodes and
+predicated tasks still check logical completion, since they can finish without
+issuing every block. The consumer checks data dependencies before execution.
+
+For packed sectors, the final valid claimant from each sector reports its bit
+after binding. For an ordinary task without sync-start, every reporter that
+observes the full mask can store the same terminal block count and supply
+seal. Cooperative reporters elect a single publisher for the ordered seal.
+Both paths keep data completion separate from supply.
+
+For a flat graph, Host marks runs of three consecutive dynamic ordinary entries
+in each engine catalog. When an idle worker reaches a new run, a real claim on
+the third entry proves that an issuer already passed the first two supply seals.
+The worker can advance directly to the third entry and perform its own normal
+claim and data checks. Fixed owners, MIX, predicates and sync-start split runs.
+A worker that owes a local execution services it at the usual cursor boundary.
+
+For an exact wave, Host marks the expanded task with `SCHEDULER_TASK_FIXED_OWNER`.
+A pure AIC block maps to its cluster index, and a pure AIV block maps to twice
+its cluster index plus its vector lane (0 or 1). A 1C1V or 1C2V block maps to
+the block assigned to its cluster, where AIV0 publishes the original active mask.
+For a full Cube + Vector MIX wave with a power-of-two cluster count of at least eight,
+clusters whose index has bit 1 set flip the high index bit to select their block.
+All other clusters use their own index. This applies with
+either sync_start setting. Fixed assignment satisfies cross-engine supply as
+soon as the image is available. An owning core advances its own catalog only
+after binding its block or publishing its local MIX descriptor. The cluster
+floor, resource order, and actual fanin still guard execution. Per-task dynamic
+claim counters and the supply seal stay zero for these tasks.
+
+Each core has one ordinary self-claim slot and one MIX member slot. An
+ordinary claim fixes the slot and owner for one block. A MIX member accepts
+the descriptor from its cluster's SSBUF bank into its MIX slot. Both slots
+retain their identity from preparation through physical return and retirement.
+Each slot checks the exact producer's run-local DONE proof before reading its
+metadata or binding its completion source. A supply-closed proof still
+requires observing completion. Each slot retains its fanin cursor and the
+current pending predecessor’s reference and completion source while the
+scheduler services other work.
+On retry, the worker checks for completion again. It clears the binding
+when the cursor advances or the slot is reused. The end of the fanin list
+indicates that all predecessors are ready.
+
+Before claiming an ordinary block and again after binding it, a non-publishing
+member checks its cluster's SSBUF generation. A new generation naming this
+lane gets the usual MIX dependency and order checks. A ready MIX is picked
+first. A blocked MIX leaves the ordinary slot available to run its predecessor.
+After binding, the ordinary slot keeps its ticket until it resumes. The MIX
+member records a dependent ordinary slot at descriptor receipt or when the
+ordinary slot first waits on it. While that member is published, its private
+flag ends the search after servicing the member. The ordinary slot checks its
+remaining dependencies after the member returns. The probe
+compares local state and SSBUF fields without polling GM.
+
+Once fanin completes, the worker publishes the payload in the same slot.
+A false predicate skips the function and retains its return obligations.
+Ordinary selection checks the applicable order before passing the slot to the
+executor. Each core keeps its worker ID from the validated run topology. Entry
+validates the READY state, the owner and the worker error word.
+A MIX member also acquires the SSBUF generation and verifies the run epoch.
+The selected worker then indexes the run's fixed Call and Binding tables and invokes the kernel.
+L1, L2 and L3 retain the trace cell resolved at READY through identity capture
+and retirement. Unsampled L0 sets READY in the private slot. A lane that
+has settled the same SSBUF generation can satisfy its own FIN check locally.
+An accountant settles only after it publishes the accounting receipt.
+When a kernel returns with outstanding deferred conditions, the registering worker
+retains its CHECK group and polls the pending entries from its local queue until they settle.
 
 ### 7.2 Business Execution and Cooperative Work
 
@@ -456,40 +558,88 @@ The executor calls the prepared function with `Call.args`. The kernel receives
 GM arguments and contexts, never a private slot or admission-state address.
 Before/after args-dump boundaries coordinate with AICPU's bounded dump service.
 Async input observation occurs on the actual consumer after dependencies settle.
+The Host aligns the proven access ranges to cache lines and merges overlaps.
+The consumer issues at most two single-line DCCI operations followed by one
+barrier. A larger footprint or an unproven access uses full-cache maintenance.
+A kernel proven to have no such accesses skips both operations.
 
-MIX and sync-start work use the ordered cooperative admission records and
-explicit physical membership. Group reservations bind each participant to its
-own prepared execution. Reservation, preparation, arm and final permission are
-separate ownership boundaries. A busy worker retains its existing obligation;
-background discovery cannot displace an admitted participant or manufacture a
-release. Cluster signaling and cache publication remain part of group ownership.
+AIV0 selects an available cluster SSBUF bank, claims one MIX block for execution,
+and release-publishes its task, block, rank and lane mask in that bank in the same call. Each named worker accepts a stable generation
+once and receives its Host-prepared Call. Execution still requires fanin, ordering and
+the applicable sync-start permit. When a participating lane has an earlier
+conflicting pure sync-start cohort, every member publishes ARRIVED and waits
+for all active arrivals for this generation. Otherwise each member can enter
+after its local arrival. Deferred dependencies gate consumers at fan-in, and the
+scheduler loop services outstanding async conditions. Each returning member publishes its generation-tagged FIN. When AIV0 needs
+the bank again, or drains the run, it checks FIN for every named member.
+Protocol capture additionally records an accountant receipt.
+The proxy records the last execution ticket published to each bank. At L0–L3 the member
+keeps CLAIMED and ENTERED in its handle and publishes RETURNED in GM on physical
+return. While the cell is BUILT, Host exports null for entry and ownership. With L4
+protocol capture, the member also publishes CLAIMED on receipt and ENTERED at its
+kernel call boundary. A timeout can distinguish a member waiting for fan-in from one
+that reached the call boundary. Run errors identify the failing operation.
 
-After the kernel returns, its async registration is sealed. The execution's
-control moves from CLAIMED to RETURNED under its fixed-owner proof. The
-real physical return contributes once to the task's canonical completion gate;
-inactive MIX resource lanes contribute no execution. Trace/group retirement
-finishes under its existing ownership before the slot is safely reused.
+The final MIX entry permit reads the SSBUF generation with an acquire barrier.
+A synchronous member can enter the kernel directly after that acquire when
+task timing, PMU and argument capture are off. A prebound async group or
+possible consumption of an async input keeps the pre-call DDR barrier.
+
+After the kernel returns, its async registration is sealed. A MIX member
+records the physical return even if sealing fails. On the CntNotify path each
+successful active member publishes its own physical credit P. An async-capable
+member also owes one condition credit Q, published at an empty seal or by the
+registering worker when its conditions hold. Each worker retains its current
+group, pending mask and condition cursor locally. Additional groups use
+per-group GM storage in FIFO order. Each pass checks at most eight conditions
+from one group and rotates outstanding groups. The worker may run independent
+kernels between checks. If the sole pending group has one COUNTER, its first
+unsatisfied check retains the validated address and threshold on the worker.
+Each pending retry samples that address once. A satisfied sample goes through
+the worker error check and descriptor validation before issuing the condition
+credit. Enqueuing another group or advancing the head invalidates the cached
+address. The resident loop continues its periodic error check between iterations.
+Consumers still consult the run-wide activation flag.
+
+When required CntNotify creation exhausts the device quota, the runner releases
+idle optional pools in the same context and retries once if it reclaimed capacity.
+Live run and capture/replay leases keep their pools throughout the retry.
+
+A5 Host requires all requested CntNotify
+slots to be mapped and 32-byte aligned before publishing the image. A missing
+slot or invalid mapping fails preparation. On CPU/sim the GM accountant waits for
+every active member's successful FIN and contributes the active lane count in
+one update. Both paths retire the bank only after the successful FIN check.
 
 ### 7.3 Canonical Completion and Retirement
 
-`completion_state` encodes immutable total in bits 63:48, remaining computation
-in bits 47:32 and debt in bits 31:0. Initial state for T physical executions is
-`(T,T,T)`. A real return atomically subtracts `(1 << 32) + 1`, reducing both
-remaining computation and compute debt. Async conditions retain additional debt
-until their join completes. DONE requires a valid total and zero computation
-and debt; a kernel return alone is insufficient.
+On A5, an ordinary ticket owner cleans its RETURNED line on physical return.
+The fence before the CntNotify credit publishes that line with the kernel's writes.
+An error fences the return before releasing the lane. Protocol capture keeps its
+separate publication boundary. The unprofiled resident variant omits the timing
+bookkeeping at retirement. Sampled L0 and higher profiling levels retain it.
 
-Each unique logical-task accountant immediately contributes one INC to a
-run-owned CntNotify. AICPU reads that count for progress and completion;
-Host-completed nodes remain separately counted. There is no per-worker pending
-count, batching threshold, timer or flush. Unmapped runs use one GM FAA per
-task. The reporting helper adds no DSB: existing completion publication and
-unconditional worker-retirement barriers preserve their respective ordering.
-After every core retires, AICPU snapshots the actual count into the GM
-`resolved_task_count` diagnostic field. Successors observe producer completion
-directly. Async CHECK keeps its exclusive lease and only settled logical
-completion reports progress; physical return with pending conditions does not.
-Trace publication, group release and safe reuse retain their ownership rules.
+On the GM path, `completion_state` encodes the immutable total in bits 63:48,
+remaining computation in bits 47:32 and debt in bits 31:0. The initial state
+for T physical executions is `(T,T,T)`. A contribution of K physical returns
+subtracts `K * ((1 << 32) + 1)`. The first nonempty async group adds one marker
+to the debt. Once all physical returns and pending groups settle, the closing
+or final-settlement operation grants one FINISH owner, which publishes DONE
+inline by changing `(T,0,1)` to `(T,0,0)`. A counted task reaches DONE when
+its P and Q contributions reach its CntNotify threshold.
+
+Host records the live nodes with no live consumer after control folding and
+Graph expansion. After bootstrap, AICPU observes each sink's existing ADD
+threshold, SET notification or GM completion state. A completed sink stays
+complete. All sinks must settle before EXIT, including any asynchronous debt.
+Independent terminal branches are checked separately. Host-only graphs have
+an empty sink list and still go through bootstrap and worker retirement.
+
+A long chain can progress while its sink stays pending. Only after the
+watchdog has seen no progress for half its budget does it sample intermediate
+state. Profiled retirement snapshots mapped counters for diagnostics. L4
+derives its resolved task count from the retired image and exports JSON `null`
+if a device task uses a counter without a valid retirement snapshot.
 
 On an error, a worker cancels only its provably owned unstarted handles to FAILED;
 it cannot invent a RETURNED Call, computation contribution or group-finished ACK.

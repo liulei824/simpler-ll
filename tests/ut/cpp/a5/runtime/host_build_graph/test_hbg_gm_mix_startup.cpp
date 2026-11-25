@@ -24,13 +24,13 @@ struct SchedulerScalarCompilation<void> {
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <tuple>
 #include <utility>
 
-#include "hbg_scheduler_test_support.h"
-#include "test_hbg_owned_execution.h"
+#include "hbg_gm_mix_test_support.h"
 
 #include "hbg_gm_mix_test_support.h"
 
@@ -60,6 +60,12 @@ void count_kernel_entry(__gm__ int64_t *) { ++startup_kernel_calls; }
 
 void idle_ready_kernel(__gm__ int64_t *) {
     ++startup_kernel_calls;
+    write_reg(RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
+}
+
+void capture_mix_entry(__gm__ int64_t *args) {
+    const auto *cell = reinterpret_cast<const SchedulerPreparedControl *>(args[0]);
+    *reinterpret_cast<uint64_t *>(args[1]) = cell->state;
     write_reg(RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
 }
 
@@ -110,7 +116,7 @@ struct StartupFixture {
 
         auto *run = storage.run_control;
         run->active_worker_count = 9;
-        run->expected_task_count = 2;
+
         run->scheduler_timeout_cycles = PLATFORM_PROF_SYS_CNT_FREQ;
         for (uint32_t worker = 0; worker < 9; ++worker) {
             auto &context = storage.contexts[worker];
@@ -142,23 +148,23 @@ struct StartupFixture {
             const uint32_t worker = i < 3 ? i : i + 3;
             if (storage.layout.protocol_layout_offset != 0) locals[i].profiling = &profiles[i];
             ASSERT_TRUE(scheduler_initialize_local_config(base(), &storage.contexts[worker], &graph_view, &locals[i]));
-            ASSERT_TRUE(scheduler_protocol_bind(base(), &locals[i]));
+            ASSERT_TRUE(scheduler_initialize_order(base(), &locals[i]));
             locals[i].cluster_signal =
                 scheduler_cluster_signal_at(reinterpret_cast<uint64_t>(cluster_storage[worker / 3].data()));
             if (worker % 3 == 1) scheduler_cluster_signal_clear(locals[i].cluster_signal, 59);
         }
         auto *run = storage.run_control;
-        for (uint32_t pass = 0; pass < 64 && scheduler_test::resolved_count(run) != 2; ++pass) {
+        for (uint32_t pass = 0; pass < 64 && storage.completed_gm_records() != 2; ++pass) {
             for (auto &local : locals) {
                 uint32_t id = UINT32_MAX;
                 bool failed = false;
-                scheduler_fill_own_slots(
+                scheduler_find_local_execution(
                     graph_view, base(), &local, run, storage.layout.protocol_layout_offset ? 4 : 0, &failed, &id
                 );
                 ASSERT_FALSE(failed);
                 if (id == UINT32_MAX) continue;
                 bool permit = false;
-                ASSERT_TRUE(scheduler_can_enter_execution(graph_view, base(), &local, run, id, &permit));
+                ASSERT_TRUE(hbg_test_check_ready_order(graph_view, base(), &local, run, id, &permit));
                 if (!permit) continue;
                 ASSERT_TRUE(hbg_test_begin_execution(&local, id));
                 const auto index = local.execution_at(id).prepared.execution_index;
@@ -169,10 +175,10 @@ struct StartupFixture {
                         base(), &local, id, call->function_bin_addr, call->args, binding->local_context
                     );
                 else execute_task(call->function_bin_addr, call->args);
-                ASSERT_TRUE(scheduler_complete_own_slot(graph_view, base(), &local, run, id, 0));
+                ASSERT_TRUE(scheduler_complete_lane_execution(graph_view, base(), &local, run, id, 0));
             }
         }
-        ASSERT_EQ(scheduler_test::resolved_count(run), 2u);
+        ASSERT_EQ(storage.completed_gm_records(), 2u);
     }
 
     void run_late_worker(uint32_t worker = 4) {
@@ -267,6 +273,24 @@ INSTANTIATE_TEST_SUITE_P(
     )
 );
 
+TEST(HbgGmMixStartupExit, PeerWaitsForItsOwnInitBitEvenWithAPreseededGmGate) {
+    StartupFixture fixture({LaneMask::all(), LaneMask::all()});
+    auto *run = fixture.storage.run_control;
+    uint32_t init = 1U;  // Only cluster 0 is initialized.
+    run->bootstrap_init_address = reinterpret_cast<uint64_t>(&init);
+    run->scheduler_timeout_cycles = 1;
+    auto *gates =
+        scheduler_state_at<SchedulerBootstrapCluster>(fixture.base(), fixture.storage.layout.bootstrap_clusters_offset);
+    gates[1].state = SCHEDULER_BOOTSTRAP_CLUSTER_INIT;
+    auto *peer = fixture.storage.local_context(&fixture.storage.contexts[3]);
+    peer->cluster_signal = scheduler_cluster_signal_at(reinterpret_cast<uint64_t>(fixture.cluster_storage[1].data()));
+    ScopedStartupRegisterObserver observer([] {});
+    SchedulerWorkerStats stats{};
+    EXPECT_FALSE((bootstrap_ready_graph<false, false>(fixture.graph_view, fixture.base(), peer, run, 9, &stats, 0)));
+    EXPECT_EQ(run->error_site, static_cast<uint64_t>(SchedulerErrorSite::BOOTSTRAP_CLUSTER_INIT_TIMEOUT));
+    EXPECT_EQ(gates[1].state, SCHEDULER_BOOTSTRAP_CLUSTER_INIT);
+}
+
 TEST(HbgProtocolStartupExit, FailedBootstrapAndExitLeaveAClosedMixPrefixUnpublished) {
     StartupFixture fixture({LaneMask::both_aiv(), LaneMask::both_aiv()}, true);
     ASSERT_NO_FATAL_FAILURE(fixture.finish_both_tasks_on_early_clusters());
@@ -309,7 +333,9 @@ TEST(HbgResidentArgsDump, FinalMixReturnHoldsCompletionAndItsSuccessorUntilTheAc
     uint32_t after_polls = 0;
     for (uint32_t block = 0; block < 3; ++block) {
         bool armed = false;
-        ASSERT_TRUE(fixture.ordinary_arm(0, 0, &armed));
+        ASSERT_TRUE(scheduler_claim_for_execute(
+            fixture.graph.graph(), fixture.base(), fixture.locals[1], fixture.run(), 0, &armed
+        ));
         ASSERT_TRUE(armed);
         for (uint32_t pass = 0; pass < 3; ++pass)
             for (uint32_t worker = 0; worker < 3; ++worker)
@@ -402,8 +428,10 @@ TEST(HbgScalarObserverLifetime, BootstrapPreservesTheResidentBinding) {
         for (uint32_t lane = 0; lane < 3; ++lane)
             storage.contexts[worker].cluster_worker_ids[lane] = lane;
     auto *local = storage.local_context(&storage.contexts[1]);
-    storage.run_control->expected_task_count = 1;
+
     storage.run_control->scheduler_timeout_cycles = PLATFORM_PROF_SYS_CNT_FREQ;
+    uint32_t arrivals = 0;
+    storage.run_control->bootstrap_arrival_address = reinterpret_cast<uint64_t>(&arrivals);
     storage.test_graphs[1] = graph.graph();
     auto buffer = std::make_unique<SchedulerActivityBuffer>();
     auto records = std::make_unique<SchedulerScalarStorageSlot[]>(2 * SCHEDULER_SCALAR_RECORD_CAPACITY);
@@ -433,11 +461,12 @@ TEST(HbgScalarObserverLifetime, BootstrapPreservesTheResidentBinding) {
             (bootstrap_ready_graph<false, true>(graph.graph(), base, local, storage.run_control, 3, &stats, 3))
         );
         EXPECT_EQ(gates[0].state, SCHEDULER_BOOTSTRAP_CLUSTER_DONE);
-        EXPECT_EQ(storage.run_control->bootstrap_arrived_count, 3u);
-        EXPECT_EQ(storage.run_control->bootstrap_complete, 1u);
+        EXPECT_EQ(arrivals, 1u);
+        EXPECT_EQ(storage.run_control->bootstrap_arrived_count, 0u);
+        EXPECT_EQ(storage.run_control->bootstrap_complete, 0u);
         EXPECT_EQ(scheduler_scalar_current(), &trace);
         EXPECT_GT(scalar_record_count(trace, SchedPhaseKind::ScalarAtomicFetchAdd), 0u);
-        EXPECT_GT(scalar_record_count(trace, SchedPhaseKind::ScalarBypassLoad), 0u);
+        EXPECT_GT(scalar_record_count(trace, SchedPhaseKind::ScalarGmLoad), 0u);
     }
     EXPECT_EQ(scheduler_scalar_current(), nullptr);
 }
@@ -456,7 +485,6 @@ TEST(HbgScalarObserverLifetime, DispatchLoopRecordsMemoryPrimitives) {
         storage.contexts[0].cluster_worker_ids[lane] = lane;
     auto *local = storage.local_context(&storage.contexts[0]);
     auto *run = storage.run_control;
-    run->expected_task_count = 1;
 
     alignas(64) std::array<uint8_t, SIM_REG_TOTAL_SIZE> registers{};
     ScopedStartupRegisterObserver observer([] {});
@@ -478,7 +506,7 @@ TEST(HbgScalarObserverLifetime, DispatchLoopRecordsMemoryPrimitives) {
         EXPECT_EQ(scalar_record_count(trace, SchedPhaseKind::ScalarExecutorScan), 0u);
         EXPECT_EQ(scheduler_scalar_current(), &trace);
         EXPECT_GT(scalar_record_count(trace, SchedPhaseKind::ScalarAtomicFetchAdd), 0u);
-        EXPECT_GT(scalar_record_count(trace, SchedPhaseKind::ScalarBypassLoad), 0u);
+        EXPECT_GT(scalar_record_count(trace, SchedPhaseKind::ScalarGmLoad), 0u);
         EXPECT_GT(scalar_record_count(trace, SchedPhaseKind::ScalarDcciOut), 0u);
         EXPECT_GT(scalar_record_count(trace, SchedPhaseKind::ScalarDsbAll), 0u);
     }
@@ -486,6 +514,169 @@ TEST(HbgScalarObserverLifetime, DispatchLoopRecordsMemoryPrimitives) {
 }
 
 class HbgExecutionIdentityEntry : public ::testing::TestWithParam<std::tuple<uint32_t, uint64_t, bool>> {};
+
+TEST(HbgExecutionIdentityEntryL0, MixMemberPublishesOnlyItsPhysicalReturn) {
+    using namespace scheduler_test::gm_mix;
+    for (const bool sampled : {false, true}) {
+        for (const bool async_input : {false, true}) {
+            SCOPED_TRACE(sampled);
+            SCOPED_TRACE(async_input);
+            GmMixFixture f({{1, kAicAiv1}}, false, 1);
+            if (async_input) f.storage.metadata[0].flags |= SCHEDULER_TASK_ASYNC_INPUT;
+            f.storage.metadata[0].timing_slot = sampled ? 0 : -1;
+            if (!sampled)
+                for (auto *local : f.locals)
+                    local->profiling = nullptr;
+            f.storage.callable_addresses[1] = reinterpret_cast<uint64_t>(&capture_mix_entry);
+            ASSERT_TRUE(f.prepare_calls());
+            auto *member = f.locals[0];
+            struct {
+                SchedulerAsyncLayout layout{};
+                SchedulerAsyncActivity activity{};
+            } image;
+            image.layout.activity_offset =
+                reinterpret_cast<uintptr_t>(&image.activity) - reinterpret_cast<uintptr_t>(&image);
+            image.activity.activated = 1;
+            std::array<SchedulerAsyncLocalState, PLATFORM_CORES_PER_BLOCKDIM> lane_async{};
+            for (uint32_t lane = 0; lane < lane_async.size(); ++lane) {
+                lane_async[lane].layout = &image.layout;
+                lane_async[lane].base = reinterpret_cast<uint8_t *>(&image);
+                f.locals[lane]->async = &lane_async[lane];
+            }
+            const auto &async = lane_async[0];
+            uint64_t index = UINT64_MAX;
+            ASSERT_TRUE(scheduler_prepared_execution_index(f.base(), member->config.prepared, 0, 0, 0, &index));
+            auto *cell = scheduler_prepared_control_at(f.base(), member->config.prepared, index);
+            auto *call = scheduler_prepared_call_at(f.base(), member->config.prepared, index);
+            alignas(64) uint64_t seen_in_kernel = 0;
+            call->input_cache_spans = 1;
+            call->input_cache_lines[0] = {
+                reinterpret_cast<uint64_t>(&seen_in_kernel), reinterpret_cast<uint64_t>(&seen_in_kernel)
+            };
+            call->num_args = 2;
+            call->args[0] = reinterpret_cast<uint64_t>(cell);
+            call->args[1] = reinterpret_cast<uint64_t>(&seen_in_kernel);
+
+            bool published = false;
+            ASSERT_TRUE(scheduler_claim_for_execute(f.graph.graph(), f.base(), f.locals[1], f.run(), 0, &published));
+            ASSERT_TRUE(published);
+            for (uint32_t pass = 0; pass < 3; ++pass)
+                for (uint32_t lane : {0u, 2u})
+                    ASSERT_TRUE(f.service_cooperative(lane));
+            ASSERT_EQ(member->execution_at(SCHEDULER_CLUSTER_MIX_EXECUTION).state, SchedulerDispatchSlotState::READY);
+            EXPECT_EQ(member->execution_at(SCHEDULER_CLUSTER_MIX_EXECUTION).may_observe_async_inputs, async_input);
+            EXPECT_EQ(member->timing_slot(SCHEDULER_CLUSTER_MIX_EXECUTION), sampled ? 0 : -1);
+            ASSERT_FALSE(async.work_activated);
+            alignas(64) std::array<uint8_t, SIM_REG_TOTAL_SIZE> registers{};
+            ScopedStartupRegisterObserver observer([] {});
+            startup_reg_base = registers.data();
+            write_reg(RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
+            SchedulerWorkerStats stats{};
+            if (sampled) {
+                ASSERT_TRUE(
+                    (run_ready_dispatch_loop<false, true>(f.graph.graph(), f.base(), member, f.run(), &stats, 0))
+                );
+            } else {
+                ASSERT_EQ(member->profiling, nullptr);
+                ASSERT_TRUE(
+                    (run_ready_dispatch_loop<false, false>(f.graph.graph(), f.base(), member, f.run(), &stats, 0))
+                );
+            }
+            EXPECT_EQ(async.work_activated, async_input);
+            const auto *trace = scheduler_state_at<SchedulerTaskTrace>(f.base(), f.storage.layout.trace_cells_offset);
+            EXPECT_EQ(trace->valid, 0u);
+            EXPECT_EQ(trace->execution_identity_flags, 0u);
+            if (sampled) {
+                EXPECT_GT(trace->kernel_start_cycles, 0u);
+                EXPECT_GE(trace->kernel_end_cycles, trace->kernel_start_cycles);
+            } else {
+                EXPECT_EQ(trace->kernel_start_cycles, 0u);
+                EXPECT_EQ(trace->kernel_end_cycles, 0u);
+            }
+            EXPECT_EQ(seen_in_kernel, scheduler_prepared_state(SchedulerPreparedPhase::BUILT));
+            EXPECT_EQ(
+                cell->state,
+                scheduler_prepared_state(SchedulerPreparedPhase::RETURNED, 0) | SCHEDULER_PREPARED_MIX_OWNED
+            );
+            EXPECT_EQ(f.signal(0)->groups[0].finished[2], 0u);
+            EXPECT_FALSE(f.task_done(0));
+            EXPECT_EQ(scheduler_read_error(f.run()), 0u);
+        }
+    }
+}
+
+void capture_mix_identity_then_change_binding(__gm__ int64_t *args) {
+    const auto *trace = reinterpret_cast<const SchedulerTaskTrace *>(args[0]);
+    auto *at_entry = reinterpret_cast<SchedulerTaskTrace *>(args[1]);
+    std::memcpy(at_entry, trace, sizeof(*at_entry));
+    auto *context = reinterpret_cast<LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX]);
+    context->block_idx = 77;
+    context->block_num = 99;
+    write_reg(RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
+}
+
+TEST(HbgExecutionIdentityEntryL3, OrderedMixMemberSeesItsFullIdentityBeforeChangingTheBinding) {
+    using namespace scheduler_test::gm_mix;
+    GmMixFixture fixture({{1, LaneMask::aic()}, {2, kAicAiv1, true}}, false, 2);
+    fixture.storage.callable_addresses[1] = reinterpret_cast<uint64_t>(&capture_mix_identity_then_change_binding);
+    ASSERT_TRUE(fixture.prepare_calls());
+    auto *member = fixture.locals[5];
+    bool published = false;
+    ASSERT_TRUE(scheduler_claim_for_execute(
+        fixture.graph.graph(), fixture.base(), fixture.locals[4], fixture.run(), 1, &published
+    ));
+    ASSERT_TRUE(published);
+    auto &descriptor = fixture.signal(1)->groups[0];
+    const auto block = static_cast<uint32_t>(descriptor.block_idx);
+    uint64_t index = UINT64_MAX;
+    ASSERT_TRUE(scheduler_prepared_execution_index(fixture.base(), member->config.prepared, 1, block, 2, &index));
+    auto *trace = scheduler_state_at<SchedulerTaskTrace>(fixture.base(), fixture.storage.layout.trace_cells_offset) +
+                  scheduler_trace_index_at(fixture.base(), member, 1, SubtaskSlot::AIV1, block);
+    SchedulerTaskTrace at_entry{};
+    std::memset(
+        &trace->execution_run_epoch, 0xff,
+        sizeof(SchedulerTaskTrace) - offsetof(SchedulerTaskTrace, execution_run_epoch)
+    );
+    auto *call = scheduler_prepared_call_at(fixture.base(), member->config.prepared, index);
+    call->num_args = 2;
+    call->args[0] = reinterpret_cast<uint64_t>(trace);
+    call->args[1] = reinterpret_cast<uint64_t>(&at_entry);
+    bool progress = false;
+    for (uint32_t pass = 0; pass < 3; ++pass)
+        for (uint32_t worker : {3u, 5u})
+            ASSERT_TRUE(fixture.ordinary_service(worker, &progress, 3));
+    ASSERT_EQ(member->execution_at(SCHEDULER_CLUSTER_MIX_EXECUTION).state, SchedulerDispatchSlotState::READY);
+    alignas(64) std::array<uint8_t, SIM_REG_TOTAL_SIZE> registers{};
+    ScopedStartupRegisterObserver observer([] {});
+    startup_reg_base = registers.data();
+    write_reg(RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
+    SchedulerWorkerStats stats{};
+    ASSERT_TRUE(
+        (run_ready_dispatch_loop<false, true>(fixture.graph.graph(), fixture.base(), member, fixture.run(), &stats, 3))
+    );
+    EXPECT_EQ(at_entry.valid, 0u);
+    EXPECT_EQ(trace->valid, 1u);
+    EXPECT_EQ(at_entry.execution_run_epoch, member->config.prepared->run_epoch);
+    EXPECT_EQ(at_entry.execution_order_key, 1u);
+    EXPECT_EQ(at_entry.execution_group_seq, descriptor.armed_generation);
+    EXPECT_EQ(at_entry.execution_block_idx, block);
+    EXPECT_EQ(at_entry.execution_block_num, 2u);
+    EXPECT_EQ(at_entry.execution_subtask_slot, 2u);
+    EXPECT_EQ(at_entry.execution_pending_slot, scheduler_trace_source_index(SCHEDULER_CLUSTER_MIX_EXECUTION));
+    EXPECT_EQ(at_entry.execution_cluster_lane, 2u);
+    EXPECT_EQ(at_entry.execution_cluster_index, 1u);
+    EXPECT_EQ(
+        at_entry.execution_identity_flags, SCHEDULER_TRACE_IDENTITY_CAPTURED | SCHEDULER_TRACE_EXECUTED |
+                                               SCHEDULER_TRACE_ORDERED | SCHEDULER_TRACE_GROUP |
+                                               SCHEDULER_TRACE_CLUSTER_GROUP
+    );
+    EXPECT_EQ(trace->execution_block_idx, block);
+    EXPECT_EQ(trace->execution_block_num, 2u);
+    auto *binding = scheduler_execution_binding_at(fixture.base(), member->config.prepared, index);
+    EXPECT_EQ(binding->local_context.block_idx, 77);
+    EXPECT_EQ(binding->local_context.block_num, 99);
+    EXPECT_EQ(fixture.run()->scheduler_error, 0u);
+}
 
 TEST_P(HbgExecutionIdentityEntry, RealExecutorCapturesEntryPayloadBeforeKernelCanChangeIt) {
     const auto [worker, level, sampled] = GetParam();
@@ -510,7 +701,6 @@ TEST_P(HbgExecutionIdentityEntry, RealExecutorCapturesEntryPayloadBeforeKernelCa
     if (!with_profiling) local->profiling = nullptr;
     ASSERT_TRUE(scheduler_protocol_bind(base, local));
     auto *run = storage.run_control;
-    run->expected_task_count = 1;
 
     alignas(64) std::array<uint8_t, SIM_REG_TOTAL_SIZE> registers{};
     startup_reg_base = registers.data();
@@ -518,7 +708,7 @@ TEST_P(HbgExecutionIdentityEntry, RealExecutorCapturesEntryPayloadBeforeKernelCa
     identity_test_payload = scheduler_execution_binding_at(base, local->config.prepared, 0);
     write_reg(RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
     ScopedStartupRegisterObserver stop_after_completion([&] {
-        if (scheduler_test::resolved_count(run) == run->expected_task_count)
+        if (storage.completed_gm_records() == storage.layout.task_count)
             write_reg(RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
     });
     SchedulerWorkerStats stats{};
@@ -640,7 +830,7 @@ TEST_P(HbgIdleDispatchArrival, EmptyPollsObserveNewWorkAndTerminationWithoutSpur
     if (level == 0) local->profiling = nullptr;
     ASSERT_TRUE(scheduler_protocol_bind(base, local));
     auto *run = storage.run_control;
-    run->expected_task_count = 2;
+
     alignas(64) std::array<uint8_t, SIM_REG_TOTAL_SIZE> registers{};
     startup_reg_base = registers.data();
     startup_kernel_calls = 0;
@@ -713,14 +903,13 @@ TEST(HbgProtocolExecution, ConsumerDiscoveryKeepsTheCompletedGenerationSeparateF
     auto *local = storage.local_context(&storage.contexts[0]);
     ASSERT_TRUE(scheduler_protocol_bind(base, local));
     auto *run = storage.run_control;
-    run->expected_task_count = 2;
 
     alignas(64) std::array<uint8_t, SIM_REG_TOTAL_SIZE> registers{};
     startup_reg_base = registers.data();
     startup_kernel_calls = 0;
     write_reg(RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
     ScopedStartupRegisterObserver stop_after_completion([&] {
-        if (scheduler_test::resolved_count(run) == run->expected_task_count)
+        if (storage.completed_gm_records() == storage.layout.task_count)
             write_reg(RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
     });
     SchedulerWorkerStats stats{};

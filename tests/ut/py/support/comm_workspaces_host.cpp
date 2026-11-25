@@ -55,8 +55,20 @@ int physical_handles = 0;
 void *fail_free_once = nullptr;
 bool fail_rollback_free = false;
 int rollback_free_attempts = 0;
+int rollback_free_engine = -1;
 bool throw_hccl_destroy = false;
+aclrtContext barrier_context = reinterpret_cast<aclrtContext>(0x101);
+const aclrtContext barrier_caller_context = barrier_context;
+bool barrier_pending = false;
+bool barrier_switch_context = true;
+int barrier_get_context_rc = 0;
+int barrier_restore_context_rc = 0;
+int barrier_submit_rc = 0;
+int barrier_sync_rc = 0;
+int barrier_sync_calls = 0;
+int barrier_submit_calls = 0;
 bool fail_context_upload = false;
+bool fail_dbcos_read = false;
 bool fail_host_register = false;
 bool unsupported_host_udma = false;
 int subcomm_creates = 0;
@@ -142,10 +154,34 @@ extern "C" aclError aclrtGetDevice(int32_t *id) {
     *id = 0;
     return ACL_SUCCESS;
 }
+extern "C" aclError aclrtGetCurrentContext(aclrtContext *context) {
+    if (barrier_get_context_rc != 0) return barrier_get_context_rc;
+    *context = barrier_context;
+    return ACL_SUCCESS;
+}
+extern "C" aclError aclrtSetCurrentContext(aclrtContext context) {
+    if (barrier_restore_context_rc != 0) return barrier_restore_context_rc;
+    barrier_context = context;
+    return ACL_SUCCESS;
+}
+extern "C" HcclResult HcclBarrier(HcclComm, aclrtStream) {
+    ++barrier_submit_calls;
+    if (barrier_switch_context) barrier_context = reinterpret_cast<aclrtContext>(0x202);
+    barrier_pending = barrier_submit_rc == 0;
+    return static_cast<HcclResult>(barrier_submit_rc);
+}
+extern "C" aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t timeout) {
+    assert(stream == reinterpret_cast<aclrtStream>(0x303));
+    assert(timeout > 0 && barrier_context == barrier_caller_context);
+    ++barrier_sync_calls;
+    if (barrier_sync_rc == 0) barrier_pending = false;
+    return barrier_sync_rc;
+}
 extern "C" aclError aclrtMalloc(void **out, size_t bytes, aclrtMemMallocPolicy) { return map_buffer(out, bytes); }
 extern "C" aclError aclrtFree(void *p) {
-    const int failed_engine =
-        workspace_fixture::fail_engine >= 0 ? workspace_fixture::fail_engine : workspace_fixture::throw_engine;
+    const int failed_engine = rollback_free_engine >= 0           ? rollback_free_engine :
+                              workspace_fixture::fail_engine >= 0 ? workspace_fixture::fail_engine :
+                                                                    workspace_fixture::throw_engine;
     if (fail_rollback_free && failed_engine >= 0 && p == workspace_fixture::last_workspace[failed_engine]) {
         ++rollback_free_attempts;
         return ACL_ERROR_FAILURE;
@@ -156,8 +192,9 @@ extern "C" aclError aclrtFree(void *p) {
     }
     return unmap_buffer(p);
 }
-extern "C" aclError aclrtMemcpy(void *out, size_t, const void *in, size_t bytes, aclrtMemcpyKind) {
+extern "C" aclError aclrtMemcpy(void *out, size_t, const void *in, size_t bytes, aclrtMemcpyKind kind) {
     if (fail_context_upload && bytes == sizeof(CommContext)) return 1;
+    if (fail_dbcos_read && kind == ACL_MEMCPY_DEVICE_TO_HOST) return ACL_ERROR_FAILURE;
     std::memcpy(out, in, bytes);
     return ACL_SUCCESS;
 }
@@ -289,9 +326,7 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
     const auto held_domains = h->domain_allocations.size();
     const int held_physical = physical_handles;
     assert(held_imports == 1 && held_peers == 1);
-    std::vector<uint32_t> masks{0, 1};
-    if ((compiled_comm_workspaces() & 2) != 0) masks.push_back(3);
-    for (uint32_t mask : masks) {
+    for (uint32_t mask : {0u, 1u}) {
         for (auto failure : {PeerFailure::IMPORT, PeerFailure::RESERVE, PeerFailure::MAP, PeerFailure::NONE}) {
             peer_failure = failure;
             fail_context_upload = failure == PeerFailure::NONE;
@@ -323,7 +358,7 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
         assert(imported_handles.size() == held_imports && peer_mappings.size() == held_peers);
     }
     assert(comm_release_domain_windows(h, held_id, 2, 0) == 0);
-    assert(mappings.size() == 1 && mappings.count(h->sdma_workspace->GetWorkspaceAddr()) == 1);
+    assert(mappings.size() == 1 && mappings.count(h->sdma_workspace.addr) == 1);
     assert(physical_handles == 0 && imported_handles.empty() && peer_mappings.empty());
     h->nranks = old_nranks;
 }
@@ -402,6 +437,9 @@ static void test_init_rollback_failure(const std::string &scenario) {
         COMM_INITIALIZATION_ABORT_REQUIRED
     );
     assert(ctx == 0 && base == 0 && size == 0);
+    // URMA and RDMA retain the manager with the domain until the coordinated
+    // abort; SDMA destroys it during its own rollback.
+    assert(live[engine] == (engine == 0 ? 0 : 1));
     assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
     assert(h->cleanup_failed && rollback_free_attempts == 1);
     void *workspace = last_workspace[engine];
@@ -417,6 +455,60 @@ static void test_init_rollback_failure(const std::string &scenario) {
     assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
     assert(comm_destroy(h) == COMM_RECLAMATION_UNCONFIRMED);
     assert(rollback_free_attempts == 1 && mappings.count(workspace) == 1);
+    std::filesystem::remove_all(folder);
+}
+
+static void test_init_partial_failure(const std::string &scenario) {
+    using namespace workspace_fixture;
+    setenv("PTO_ROCE_PHYIDS", "0", 1);
+    setenv("PTO_ROCE_LOCAL_IP", "127.0.0.1", 1);
+    char folder[] = "/tmp/simpler-workspace-partial-XXXXXX";
+    assert(mkdtemp(folder));
+    auto *h = new CommHandle_{};
+    h->rank = 0;
+    h->nranks = 1;
+    h->rootinfo_path = std::string(folder) + "/root";
+    h->hccl_comm = reinterpret_cast<HcclComm>(1);
+    const uint32_t ranks[] = {0};
+    uint64_t ctx = 0, base = 0;
+    size_t size = 0;
+
+    if (scenario == "init_rdma_dbcos_fail") {
+#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
+        // Init succeeds; the dbCos device-to-host read fails.
+        fail_dbcos_read = true;
+        fail_rollback_free = true;
+        rollback_free_engine = 2;
+        assert(
+            comm_alloc_domain_windows(h, 1, ranks, 1, 0, 4096, 1U << 2, &ctx, &base, &size) ==
+            COMM_INITIALIZATION_ABORT_REQUIRED
+        );
+        assert(ctx == 0 && base == 0 && size == 0);
+        assert(live[2] == 1 && rollback_free_attempts == 0);
+        const auto &allocation = *h->domain_allocations.at(1);
+        assert(allocation.rdma_workspace_addr != nullptr && mappings.count(allocation.rdma_workspace_addr) == 1);
+        assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(live[2] == 0 && rollback_free_attempts == 1);
+        assert(mappings.count(allocation.rdma_workspace_addr) == 1);
+#else
+        assert(false);
+#endif
+    } else {
+        assert(scenario == "init_urma_alloc_fail");
+        // Device allocation succeeds; the host manager allocation fails.
+        pto::comm::urma::UrmaWorkspaceManager::fail_alloc = true;
+        assert(
+            comm_alloc_domain_windows(h, 1, ranks, 1, 0, 4096, 1U << 1, &ctx, &base, &size) ==
+            COMM_INITIALIZATION_ABORT_REQUIRED
+        );
+        assert(ctx == 0 && base == 0 && size == 0);
+        assert(live[1] == 0 && rollback_free_attempts == 0);
+        const auto &allocation = *h->domain_allocations.at(1);
+        void *workspace = allocation.urma_workspace_addr;
+        assert(workspace != nullptr && mappings.count(workspace) == 1);
+        assert(comm_abort_domain_windows(h, 1, 1, 0) == 0);
+        assert(mappings.empty() && h->domain_allocations.empty());
+    }
     std::filesystem::remove_all(folder);
 }
 
@@ -624,16 +716,14 @@ static void test_host_domain(const std::string &scenario) {
         return;
     }
     assert(rc == 0 && ctx != 0 && base != 0 && size >= 64);
-    assert(physical_handles == (device_context != 0 ? 2 : 0));
-    assert(peer_import_calls == (device_context != 0 ? 1 : 0));
+    assert(physical_handles == (device_context != 0 ? 1 : 0));
+    assert(peer_import_calls == 0);
     const auto *context = reinterpret_cast<const CommContext *>(ctx);
-    assert(context->windowsOut[0] == base);
+    assert(context->windowsIn[0] == base && context->windowsOut[0] == base);
     if (mask != 0) {
-        for (auto address : context->windowsIn)
-            assert(address == 0);
+        for (size_t peer = 1; peer < COMM_MAX_RANK_NUM; ++peer)
+            assert(context->windowsIn[peer] == 0);
         assert(registered_hosts.size() == 1);
-    } else {
-        assert(context->windowsIn[0] == base);
     }
     assert((context->windowsIn[1] != 0) == peer_mte && context->windowsOut[1] == 0);
     if (peer_mte) {
@@ -695,7 +785,7 @@ static void test_host_domain(const std::string &scenario) {
         if (device_context != 0) {
             assert(h->domain_allocations.size() == 1 && live[1] == 1);
             const auto *device_view = reinterpret_cast<const CommContext *>(device_context);
-            assert(device_view->windowsIn[0] != 0 && device_view->windowsIn[1] != 0);
+            assert(device_view->windowsIn[0] != 0 && device_view->windowsIn[1] == 0);
             assert(comm_workspace<CommWorkspaceKind::URMA>(*device_view).addr != 0);
             assert(comm_release_domain_windows(h.get(), 2, 2, 0) == 0);
         }
@@ -870,6 +960,41 @@ static void test_basic_window() {
 #include "comm_ccu_failure.h"
 #endif
 
+static void test_barrier_completion(const std::string &scenario) {
+    CommHandle_ handle{};
+    handle.hccl_comm = reinterpret_cast<HcclComm>(0x404);
+    handle.stream = reinterpret_cast<aclrtStream>(0x303);
+    barrier_switch_context = scenario != "barrier_same_context";
+    barrier_get_context_rc = scenario == "barrier_context_error" ? ACL_ERROR_FAILURE : 0;
+    barrier_restore_context_rc = scenario == "barrier_restore_error" ? ACL_ERROR_FAILURE : 0;
+    barrier_submit_rc = scenario == "barrier_submit_error" ? HCCL_E_INTERNAL : 0;
+    barrier_sync_rc = scenario == "barrier_sync_error" ? ACL_ERROR_FAILURE : 0;
+    const int rc = comm_barrier(&handle);
+    if (barrier_get_context_rc != 0) {
+        assert(rc == barrier_get_context_rc && barrier_submit_calls == 0 && barrier_sync_calls == 0);
+        assert(!handle.cleanup_failed);
+        return;
+    }
+    if (barrier_restore_context_rc != 0) {
+        assert(rc == barrier_restore_context_rc && barrier_sync_calls == 0 && handle.cleanup_failed);
+        assert(comm_destroy(&handle) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(comm_barrier(&handle) == COMM_RECLAMATION_UNCONFIRMED && barrier_submit_calls == 1);
+        return;
+    }
+    assert(barrier_context == barrier_caller_context);
+    if (barrier_submit_rc != 0) {
+        assert(rc == barrier_submit_rc && barrier_sync_calls == 0);
+    } else if (barrier_sync_rc != 0) {
+        assert(rc == barrier_sync_rc && barrier_pending && barrier_sync_calls == 1);
+        assert(handle.cleanup_failed);
+        assert(comm_destroy(&handle) == COMM_RECLAMATION_UNCONFIRMED);
+        assert(comm_barrier(&handle) == COMM_RECLAMATION_UNCONFIRMED && barrier_submit_calls == 1);
+    } else {
+        assert(rc == 0 && !barrier_pending && barrier_sync_calls == 1);
+        assert(!handle.cleanup_failed);
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef SIMPLER_TEST_CCU_BACKEND
     assert(argc == 3);
@@ -881,6 +1006,10 @@ int main(int argc, char **argv) {
     return 0;
 #endif
     if (argc == 2) {
+        if (std::string(argv[1]).find("barrier_") == 0) {
+            test_barrier_completion(argv[1]);
+            return 0;
+        }
         if (std::string(argv[1]).find("host_mte") == 0) {
             test_host_mte_domain(argv[1]);
             return 0;
@@ -890,7 +1019,12 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (std::string(argv[1]).find("init_") == 0) {
-            test_init_rollback_failure(argv[1]);
+            if (std::string(argv[1]).find("dbcos_fail") != std::string::npos ||
+                std::string(argv[1]).find("alloc_fail") != std::string::npos) {
+                test_init_partial_failure(argv[1]);
+            } else {
+                test_init_rollback_failure(argv[1]);
+            }
             return 0;
         }
         if (std::string(argv[1]).find("host_") == 0) {
@@ -954,6 +1088,10 @@ int main(int argc, char **argv) {
         ) == COMM_DOMAIN_URMA_CONFIG_INVALID
     );
     assert(h->used_domain_ids.empty() && h->domain_allocations.empty() && mappings.empty());
+    for (uint32_t mask : {3u, 6u, 10u}) {
+        assert(allocate(mask, first, first_ctx) == COMM_DOMAIN_WORKSPACE_UNSUPPORTED);
+        assert(h->used_domain_ids.empty() && h->domain_allocations.empty() && mappings.empty());
+    }
     assert(allocate(0, first, first_ctx) == 0);
     assert(started[0] == 0 && started[1] == 0 && started[2] == 0);
     release(first);
@@ -1037,23 +1175,20 @@ int main(int argc, char **argv) {
 
     if ((compiled_comm_workspaces() & 2) != 0) {
         uint64_t second = 0, second_ctx = 0;
-        assert(allocate(3, first, first_ctx) == 0);
-        assert(allocate(3, second, second_ctx) == 0);
+        assert(allocate(2, first, first_ctx) == 0);
+        assert(allocate(2, second, second_ctx) == 0);
         const auto *a = reinterpret_cast<CommContext *>(first_ctx);
         const auto *b = reinterpret_cast<CommContext *>(second_ctx);
-        assert(comm_workspace<CommWorkspaceKind::SDMA>(*a).size == pto::comm::sdma::kSdmaWorkspaceBytes);
-        assert(comm_workspace<CommWorkspaceKind::SDMA>(*b).size == pto::comm::sdma::kSdmaWorkspaceBytes);
-        assert(comm_workspace<CommWorkspaceKind::SDMA>(*a).addr == comm_workspace<CommWorkspaceKind::SDMA>(*b).addr);
+        assert(comm_workspace<CommWorkspaceKind::SDMA>(*a).addr == 0);
         assert(comm_workspace<CommWorkspaceKind::URMA>(*a).addr != comm_workspace<CommWorkspaceKind::URMA>(*b).addr);
-        assert(comm_workspace<CommWorkspaceKind::SDMA>(*a).addr != comm_workspace<CommWorkspaceKind::URMA>(*a).addr);
         release(first);
-        assert(live[1] == 1 && live[0] == 1);
+        assert(live[1] == 1 && live[0] == 0);
         const auto held_mappings = mappings.size();
         const int held_physical = physical_handles;
         zero_size_engine = 1;
         const int starts = started[1];
         uint64_t zero_id = 0, zero_ctx = 0;
-        assert(allocate(3, zero_id, zero_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
+        assert(allocate(2, zero_id, zero_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
         assert(started[1] == starts);
         assert(comm_abort_domain_windows(h, zero_id, h->domain_allocations.at(zero_id)->nranks, 0) == 0);
         assert(mappings.size() == held_mappings && physical_handles == held_physical);
@@ -1065,12 +1200,12 @@ int main(int argc, char **argv) {
             throw_engine = failure == 1 ? 1 : -1;
             fail_context_upload = failure == 2;
             uint64_t rejected = 0, rejected_ctx = 0;
-            assert(allocate(3, rejected, rejected_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
+            assert(allocate(2, rejected, rejected_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
             assert(h->domain_allocations.count(rejected) == 1);
             assert(comm_abort_domain_windows(h, rejected, h->domain_allocations.at(rejected)->nranks, 0) == 0);
             assert(h->domain_allocations.count(rejected) == 0);
             assert(mappings.size() == held_mappings && physical_handles == held_physical);
-            assert(live[1] == 1 && live[0] == 1);
+            assert(live[1] == 1 && live[0] == 0);
         }
         fail_engine = throw_engine = invalid_addr_engine = invalid_size_engine = -1;
         fail_context_upload = false;
@@ -1112,6 +1247,8 @@ int main(int argc, char **argv) {
         fail_context_upload = false;
         release(first);
     }
+    assert(allocate(1, first, first_ctx) == 0);
+    release(first);
     const int sdma_starts = started[0];
     assert(allocate(0, first, first_ctx) == 0);
     assert(started[0] == sdma_starts);
@@ -1124,14 +1261,14 @@ int main(int argc, char **argv) {
     release(first);
     assert(allocate(7, first, first_ctx) != 0);
     assert(allocate(16, first, first_ctx) != 0);
-    assert(mappings.size() == 1 && mappings.count(h->sdma_workspace->GetWorkspaceAddr()) == 1);
+    assert(mappings.size() == 1 && mappings.count(h->sdma_workspace.addr) == 1);
     assert(physical_handles == 0);
     test_peer_import_rollback(h, next_id);
     // Finalization must also reclaim domains whose caller skipped explicit release.
     assert(allocate(1, first, first_ctx) == 0);
     if ((compiled_comm_workspaces() & 2) != 0) {
         uint64_t held = 0, held_ctx = 0;
-        assert(allocate(3, held, held_ctx) == 0);
+        assert(allocate(2, held, held_ctx) == 0);
     }
     if ((compiled_comm_workspaces() & 4) != 0) {
         uint64_t held = 0, held_ctx = 0;
@@ -1156,17 +1293,17 @@ int main(int argc, char **argv) {
     const int starts = started[0];
     assert(allocate(1, first, first_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
     assert(comm_abort_domain_windows(h, first, 1, 0) == 0);
-    assert(started[0] == starts && !h->sdma_workspace && mappings.empty() && physical_handles == 0);
+    assert(started[0] == starts && h->sdma_workspace.impl == nullptr && mappings.empty() && physical_handles == 0);
     zero_size_engine = -1;
     throw_engine = 0;
     assert(allocate(1, first, first_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
     assert(comm_abort_domain_windows(h, first, 1, 0) == 0);
-    assert(!h->sdma_workspace && mappings.empty() && physical_handles == 0 && live[0] == 0);
+    assert(h->sdma_workspace.impl == nullptr && mappings.empty() && physical_handles == 0 && live[0] == 0);
     throw_engine = -1;
     fail_engine = 0;
     assert(allocate(1, first, first_ctx) == COMM_INITIALIZATION_ABORT_REQUIRED);
     assert(comm_abort_domain_windows(h, first, 1, 0) == 0);
-    assert(!h->sdma_workspace && mappings.empty() && physical_handles == 0);
+    assert(h->sdma_workspace.impl == nullptr && mappings.empty() && physical_handles == 0);
     assert(allocate(0, first, first_ctx) == 0);
     assert(!comm_workspace<CommWorkspaceKind::SDMA>(*reinterpret_cast<CommContext *>(first_ctx)).addr);
     release(first);

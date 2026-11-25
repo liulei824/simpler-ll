@@ -71,8 +71,6 @@ namespace {
 
 using namespace pto2::resident;
 
-constexpr uint64_t kUnused = UINT64_C(0xa5a5a5a5a5a5a5a5);
-
 TEST(HbgAsyncControl, PreservesSpecificRegistrationFailuresAtTheRunBoundary) {
     SchedulerAsyncLocalState local;
     local.error_code = SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
@@ -162,22 +160,18 @@ struct AsyncFixture {
     SchedulerLocalState *local(uint32_t worker = 0) { return storage.local_context(&storage.contexts[worker]); }
     void bind_package(uint32_t worker = 0) {
         auto *state = local(worker);
-        auto &slot = state->execution_at(0);
-        ASSERT_EQ(scheduler_gm_fetch_add(task_control(slot.task_ref)->next_block, UINT64_C(1)), slot.block_idx);
-        ASSERT_TRUE(scheduler_acquire_execution_token(
-            base(), state->config.prepared, worker, slot.task_ref, slot.block_idx, slot.subtask_slot, &slot.prepared
-        ));
-        ASSERT_TRUE(scheduler_close_ordinary_supply(
-            graph.graph(), base(), state, storage.run_control, slot.task_ref,
-            slot.block_idx + 1 == storage.metadata[slot.task_ref].logical_block_num,
-            storage.metadata[slot.task_ref].logical_block_num, slot.block_idx
-        ));
+        auto &token = state->execution_tokens[0];
+        ASSERT_EQ(scheduler_gm_fetch_add(task_control(token.task_ref)->next_block, UINT64_C(1)), token.block_idx);
+        token.state = SchedulerDispatchSlotState::TICKETED;
+        token.metadata = storage.metadata[token.task_ref];
+        token.closes_supply = token.block_idx + 1 == storage.metadata[token.task_ref].logical_block_num;
+        ASSERT_TRUE(scheduler_bind_ticketed_execution(graph.graph(), base(), state, storage.run_control, token, 0));
     }
     bool next_execution(uint32_t *slot) {
         if (!storage.prepare_calls(graph.graph())) return false;
         for (uint64_t probe = 0; probe <= graph.graph().task_count; ++probe) {
             bool failed = false;
-            scheduler_fill_own_slots(graph.graph(), base(), local(), storage.run_control, 0, &failed, slot);
+            scheduler_find_local_execution(graph.graph(), base(), local(), storage.run_control, 0, &failed, slot);
             if (failed) return false;
             if (*slot != UINT32_MAX) return true;
         }
@@ -190,15 +184,25 @@ struct AsyncFixture {
         if (selected != nullptr) *selected = slot;
         return true;
     }
+    void run_single_block_producer() {
+        int64_t task = SCHEDULER_TASK_REF_INVALID;
+        uint32_t slot = UINT32_MAX;
+        ASSERT_TRUE(select_execution(&task, &slot));
+        ASSERT_EQ(task, 0);
+        local()->execution_at(slot).state = SchedulerDispatchSlotState::EXECUTING;
+        register_counter(start(), 0);
+        ASSERT_TRUE(scheduler_async_seal_execution(&workers[0], task, 0, 0, executions[0]));
+        ASSERT_TRUE(
+            (scheduler_complete_lane_execution<false>(graph.graph(), base(), local(), storage.run_control, slot, 0))
+        );
+    }
     SchedulerTaskControl *task_control(int64_t ref) {
         return scheduler_state_at<SchedulerTaskControl>(base(), storage.layout.task_controls_offset) + ref;
     }
     SchedulerAsyncTaskJoin &join(uint32_t index = 0) {
         return scheduler_state_at<SchedulerAsyncTaskJoin>(base(), plan.layout.joins_offset)[index];
     }
-    SchedulerAsyncLease &group_lease(uint32_t index = 0) {
-        return scheduler_state_at<SchedulerAsyncLease>(base(), plan.layout.group_leases_offset)[index];
-    }
+
     bool done(int64_t task = 0) {
         return scheduler_completion_done(scheduler_gm_fetch_add(task_control(task)->completion_state, UINT64_C(0)));
     }
@@ -233,6 +237,10 @@ struct AsyncFixture {
             );
         return progress;
     }
+    bool service(bool &progress, uint32_t worker = 0) {
+        return scheduler_service_async_slice(graph.graph(), base(), local(worker), storage.run_control, progress);
+    }
+
     SchedulerSubtaskFinishResult return_next(int64_t task, SchedulerLocalState *state, uint64_t *gate = nullptr) {
         const auto word = scheduler_gm_query(task_control(task)->completion_state);
         const auto &metadata = storage.metadata[task];
@@ -248,7 +256,7 @@ struct AsyncFixture {
                 break;
             }
         }
-        return scheduler_contribute_subtask<false>(graph.graph(), base(), state, storage.run_control, slot, 0, gate);
+        return scheduler_publish_fanout<false>(graph.graph(), base(), state, storage.run_control, slot, 0, gate);
     }
     // close_computation is called by the last physical return. Drive that
     // precondition through the real counter operation, once per remaining unit.
@@ -269,6 +277,86 @@ struct AsyncFixture {
     }
 };
 
+TEST(HbgCrossRankOrdering, DeferredPeerWaitLeavesCapacityForItsIndependentSignalProducer) {
+    // Two independent replicas. W registers a remote condition, P satisfies the other replica's W.
+    constexpr int blockers = 2 * SCHEDULER_EXECUTION_TOKEN_COUNT;
+    constexpr int tail = 2 + blockers;
+    constexpr int tasks = tail + 2;
+    std::vector<AsyncTaskPlanInput> inputs;
+    for (int ref = 0; ref < tasks; ++ref)
+        inputs.push_back(async_task(ref, ref >= 2 && ref < tail ? 2 : 1, LaneMask::aiv0(), ref == 0 ? 1 : 0));
+    std::array<std::unique_ptr<AsyncFixture>, 2> ranks;
+    for (auto &rank : ranks) {
+        rank = std::make_unique<AsyncFixture>(tasks, inputs);
+        auto &f = *rank;
+        std::vector<int32_t> preds;
+        for (int ref = 2; ref < tail; ++ref) {
+            f.graph.executable(ref, 1, {0});
+            preds.push_back(ref);
+        }
+        f.graph.executable(tail, 1, preds);
+        f.graph.executable(tail + 1, 1, {tail});
+        std::vector<SchedulerTaskMetadata> meta(f.storage.metadata, f.storage.metadata + tasks);
+        SchedulerTaskCatalogPlan catalog;
+        ASSERT_TRUE(scheduler_plan_task_catalog(meta, 1, f.storage.catalog_begin, &catalog));
+        SchedulerDependencyPlan deps;
+        ASSERT_TRUE(scheduler_plan_dependencies(f.graph.graph(), meta, {}, deps));
+        const bool promote =
+            scheduler_can_defer_side_tasks(false, f.plan.layout.group_count != 0, catalog.header.control_count, meta);
+        ASSERT_FALSE(promote);
+        ASSERT_TRUE(scheduler_order_task_catalog(deps, meta, &catalog, nullptr, promote));
+        ASSERT_EQ(catalog.header_offset, f.storage.task_catalog_offset);
+        scheduler_init_task_catalog(f.base(), catalog);
+        for (int worker = 0; worker < 3; ++worker)
+            f.local(worker)->config.engine_catalog = scheduler_task_catalog(f.base(), catalog.header, worker != 0);
+    }
+    for (int round = 0; round < 128; ++round) {
+        for (int rank = 0; rank < 2; ++rank) {
+            auto &f = *ranks[rank];
+            for (int worker : {1, 2}) {
+                auto *local = f.local(worker);
+                bool failed = false;
+                uint32_t slot = UINT32_MAX;
+                scheduler_find_local_execution(
+                    f.graph.graph(), f.base(), local, f.storage.run_control, 0, &failed, &slot
+                );
+                ASSERT_FALSE(failed);
+                if (slot == UINT32_MAX) continue;
+                bool permit = false;
+                ASSERT_TRUE(
+                    hbg_test_check_ready_order(f.graph.graph(), f.base(), local, f.storage.run_control, slot, &permit)
+                );
+                ASSERT_TRUE(permit);
+                ASSERT_TRUE(hbg_test_begin_execution(local, slot));
+                const auto task = local->execution_at(slot).task_ref;
+                if (task == 0) {
+                    f.register_counter(f.start(0, 0, 1, worker), 1);
+                    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[worker], 0, 0, 1, f.executions[worker]));
+                } else if (task == 1) {
+                    ranks[1 - rank]->signal[0] = 1;
+                }
+                ASSERT_TRUE(
+                    scheduler_complete_lane_execution<false>(
+                        f.graph.graph(), f.base(), local, f.storage.run_control, slot, 0
+                    )
+                );
+            }
+            for (int worker : {0, 1, 2})
+                f.check(worker);
+        }
+    }
+    for (auto &rank : ranks) {
+        auto &f = *rank;
+        EXPECT_EQ(f.task_control(1)->claim_seal, 1u)
+            << "occupied " << scheduler_execution_token_count(f.local(1)) << "+"
+            << scheduler_execution_token_count(f.local(2))
+            << " W.P=" << scheduler_completion_count(f.task_control(0)->completion_state) << " W.DONE=" << f.done(0)
+            << " signal=" << f.signal[0];
+        EXPECT_TRUE(f.done(tail + 1));
+        EXPECT_EQ(f.storage.run_control->scheduler_error, 0u);
+    }
+}
+
 TEST(HbgAsyncControl, DeferredCloseConsumesTheReturnProofWithoutRereadingGateOrJoin) {
     for (const bool condition_ready : {false, true}) {
         AsyncFixture f(1);
@@ -276,7 +364,7 @@ TEST(HbgAsyncControl, DeferredCloseConsumesTheReturnProofWithoutRereadingGateOrJ
         ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
         if (condition_ready) {
             f.signal[0] = 1;
-            ASSERT_TRUE(f.check(1));
+            ASSERT_TRUE(f.check(0));
         }
         ASSERT_TRUE(f.return_remaining(0, f.local(2)));
         const uint64_t gate = f.task_control(0)->completion_state;
@@ -298,7 +386,7 @@ TEST(HbgAsyncControl, DeferredCloseConsumesTheReturnProofWithoutRereadingGateOrJ
         } else {
             ASSERT_EQ(completion.result, SchedulerAsyncCompletionResult::WAITING);
             f.signal[0] = 1;
-            ASSERT_TRUE(f.check(1));
+            ASSERT_TRUE(f.check(0));
         }
         EXPECT_TRUE(f.done());
     }
@@ -313,6 +401,7 @@ TEST(HbgAsyncControl, HostPreboundEntryUsesExactGroupWithoutRegisteringCredit) {
         ASSERT_TRUE(scheduler_prepared_execution_index(f.base(), f.local()->config.prepared, 0, 1, 0, &index));
         auto &global = scheduler_execution_binding_at(f.base(), f.local()->config.prepared, index)->global_context;
         const uint64_t completion_before = f.task_control(0)->completion_state;
+        global.async_present = 1;
         if (corrupt == 1) ++global.async_run_epoch;
         if (corrupt == 2) --global.async_image_bytes;
         AsyncWriter writer{};
@@ -321,7 +410,7 @@ TEST(HbgAsyncControl, HostPreboundEntryUsesExactGroupWithoutRegisteringCredit) {
         EXPECT_EQ(global.async_present, corrupt == 0 ? 1u : 0u);
         EXPECT_EQ(f.task_control(0)->completion_state, completion_before);
         EXPECT_EQ(f.join().word, 0u);
-        EXPECT_EQ(f.group_lease(1).word, kUnused);
+        EXPECT_EQ(f.workers[0].pending_group, ASYNC_INVALID_INDEX);
         if (corrupt != 0) {
             EXPECT_EQ(writer.image, nullptr);
             continue;
@@ -366,7 +455,7 @@ TEST(HbgAsyncControl, BoundExecutionRejectsChangedRunOrStorageBeforePublishing) 
         }
         EXPECT_FALSE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, writer));
         EXPECT_EQ(scheduler_async_pending::registered(f.join().word), 0u);
-        EXPECT_EQ(f.group_lease().word, kUnused);
+        EXPECT_EQ(f.workers[0].pending_group, ASYNC_INVALID_INDEX);
     }
 }
 
@@ -379,15 +468,12 @@ TEST(HbgAsyncControl, BoundExecutionStillChecksTaskBlockAndLaneOnReturn) {
             &f.workers[0], corrupt == 0 ? 1 : 0, corrupt == 1 ? 1 : 0, corrupt == 2 ? 1 : 0, writer
         ));
         EXPECT_EQ(scheduler_async_pending::registered(f.join().word), 0u);
-        EXPECT_EQ(f.group_lease().word, kUnused);
+        EXPECT_EQ(f.workers[0].pending_group, ASYNC_INVALID_INDEX);
     }
 }
 
 TEST(HbgAsyncControl, CapableZeroConditionGroupStillPublishesItsReservedQAtPhysicalReturn) {
     AsyncFixture f(1);
-    uint32_t run_completed = 0;
-    f.storage.run_control->run_completed_read_address = reinterpret_cast<uint64_t>(&run_completed);
-    f.storage.run_control->run_completed_add_address = reinterpret_cast<uint64_t>(&run_completed);
     uint32_t count = 0;
     auto *counter =
         scheduler_state_at<SchedulerTaskCompletionCounter>(f.base(), f.storage.layout.completion_counters_offset);
@@ -403,12 +489,11 @@ TEST(HbgAsyncControl, CapableZeroConditionGroupStillPublishesItsReservedQAtPhysi
     slot.block_idx = 0;
     slot.subtask_slot = 0;
     slot.state = SchedulerDispatchSlotState::EXECUTING;
-    slot.completion_credits = 2;  // Has a reserved group, but it sealed empty.
     f.bind_package();
 
-    ASSERT_TRUE(
-        (scheduler_complete_own_slot<false, true>(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0))
-    );
+    ASSERT_TRUE((scheduler_complete_lane_execution<false>(
+        f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0, !deferred
+    )));
     EXPECT_EQ(count, 2u);
     EXPECT_EQ(scheduler_completion_counter_observe(counter[0]), 1);
     EXPECT_FALSE(f.check());
@@ -419,9 +504,6 @@ TEST(HbgAsyncControl, AddConditionsBeforeOrAfterPhysicalReturnNeedNoGlobalJoinOr
     for (bool condition_first : {false, true}) {
         SCOPED_TRACE(condition_first);
         AsyncFixture f;
-        uint32_t run_completed = 0;
-        f.storage.run_control->run_completed_read_address = reinterpret_cast<uint64_t>(&run_completed);
-        f.storage.run_control->run_completed_add_address = reinterpret_cast<uint64_t>(&run_completed);
         f.graph.executable(1, 0, {0});
         ASSERT_TRUE(f.storage.prepare_calls(f.graph.graph()));
         uint32_t count = 0;
@@ -442,7 +524,7 @@ TEST(HbgAsyncControl, AddConditionsBeforeOrAfterPhysicalReturnNeedNoGlobalJoinOr
         EXPECT_EQ(f.task_control(0)->completion_state, scheduler_completion_initial_state(1));
         if (condition_first) {
             f.signal[0] = 1;
-            ASSERT_TRUE(f.check(1));
+            ASSERT_TRUE(f.check(0));
             EXPECT_EQ(count, 1u);
             EXPECT_EQ(
                 scheduler_observe_cached_completion(f.base(), f.local(), 0), SchedulerCompletionObservation::PENDING
@@ -453,12 +535,11 @@ TEST(HbgAsyncControl, AddConditionsBeforeOrAfterPhysicalReturnNeedNoGlobalJoinOr
         slot.block_idx = 0;
         slot.subtask_slot = 0;
         slot.state = SchedulerDispatchSlotState::EXECUTING;
-        slot.completion_credits = 1;
         f.bind_package();
 
         const auto returned = slot.prepared;
         ASSERT_TRUE((
-            scheduler_complete_own_slot<false, true>(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0)
+            scheduler_complete_lane_execution<false>(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0)
         ));
         EXPECT_EQ(slot.state, SchedulerDispatchSlotState::FREE);
         EXPECT_EQ(
@@ -480,7 +561,7 @@ TEST(HbgAsyncControl, AddConditionsBeforeOrAfterPhysicalReturnNeedNoGlobalJoinOr
             ASSERT_TRUE(f.next_execution(&blocked_slot));
             EXPECT_EQ(blocked_slot, UINT32_MAX);
             f.signal[0] = 1;
-            EXPECT_TRUE(f.check(2));
+            EXPECT_TRUE(f.check(0));
         }
         EXPECT_EQ(count, 2u);
         EXPECT_FALSE(f.check(1));
@@ -489,13 +570,9 @@ TEST(HbgAsyncControl, AddConditionsBeforeOrAfterPhysicalReturnNeedNoGlobalJoinOr
         ASSERT_TRUE(f.select_execution(&ready));
         EXPECT_EQ(ready, 1);
         EXPECT_FALSE(f.done());
-        bool progress = false;
-        ASSERT_TRUE(
-            scheduler_service_counter_accounting(f.graph.graph(), f.base(), f.local(), f.storage.run_control, &progress)
-        );
-        EXPECT_TRUE(progress);
+        scheduler_snapshot_counter_completions(f.graph.graph(), f.base(), f.local(), f.storage.run_control);
         EXPECT_TRUE(f.done());
-        EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+        EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     }
 }
 
@@ -515,7 +592,7 @@ TEST(HbgAsyncControl, ReturnedExecutionReleasesSlotButCannotReleaseConsumerBefor
 
     const auto returned_handle = slot.prepared;
     ASSERT_TRUE(
-        (scheduler_complete_own_slot<false, true>(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0))
+        (scheduler_complete_lane_execution<false>(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0))
     );
     EXPECT_TRUE(scheduler_prepared_already_returned(f.base(), f.local()->config.prepared, returned_handle));
     EXPECT_EQ(
@@ -534,14 +611,14 @@ TEST(HbgAsyncControl, ReturnedExecutionReleasesSlotButCannotReleaseConsumerBefor
     EXPECT_NE(scheduler_cached_task_proof(f.local(), 0), SchedulerTaskProof::DONE);
     EXPECT_FALSE(f.check(1));
     EXPECT_FALSE(f.check(2));
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 0u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 0u);
     uint32_t blocked_slot = UINT32_MAX;
     ASSERT_TRUE(f.next_execution(&blocked_slot));
     EXPECT_EQ(blocked_slot, UINT32_MAX);
     EXPECT_EQ(scheduler_execution_token_count(f.local()), 1u);
     __atomic_store_n(&f.signal[0], 1u, __ATOMIC_RELEASE);
-    EXPECT_TRUE(f.check(2));
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::TERMINAL);
+    EXPECT_TRUE(f.check(0));
+    EXPECT_FALSE(scheduler_async_service_due(f.workers[0]));
     EXPECT_TRUE(scheduler_async_pending::ready_to_finish(f.join().word));
     EXPECT_TRUE(f.done());
     EXPECT_EQ(
@@ -551,9 +628,9 @@ TEST(HbgAsyncControl, ReturnedExecutionReleasesSlotButCannotReleaseConsumerBefor
     int64_t ready = -1;
     EXPECT_TRUE(f.select_execution(&ready));
     EXPECT_EQ(ready, 1);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     EXPECT_FALSE(f.check());
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
 }
 
 TEST(HbgAsyncControl, ConditionsMaySettleBeforeTheLastPhysicalBlockReleases) {
@@ -562,16 +639,16 @@ TEST(HbgAsyncControl, ConditionsMaySettleBeforeTheLastPhysicalBlockReleases) {
     f.register_counter(writer, 0);
     ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
     EXPECT_EQ(f.task_control(0)->completion_state, scheduler_completion_encode(1, 1, 2));
-    EXPECT_TRUE(f.check(1));
+    EXPECT_TRUE(f.check(0));
     EXPECT_EQ(f.task_control(0)->completion_state, scheduler_completion_encode(1, 1, 2));
     EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 0u);
     EXPECT_FALSE(scheduler_async_pending::closed(f.join().word));
     EXPECT_FALSE(f.check());
     EXPECT_TRUE(f.close(2));
     EXPECT_TRUE(f.done());
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     EXPECT_FALSE(f.check(1));
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
 }
 
 TEST(HbgAsyncControl, ZeroConditionSingleExecutionPermitsItsPendingSuccessor) {
@@ -587,7 +664,7 @@ TEST(HbgAsyncControl, ZeroConditionSingleExecutionPermitsItsPendingSuccessor) {
     slot.subtask_slot = 0;
     slot.state = SchedulerDispatchSlotState::EXECUTING;
     f.bind_package();
-    ASSERT_TRUE(scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0));
+    ASSERT_TRUE(scheduler_complete_lane_execution(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0));
     EXPECT_EQ(hbg_test_eligible_mask(f.local()), 0u);
     EXPECT_EQ(slot.state, SchedulerDispatchSlotState::FREE);
     uint32_t direct_slot = UINT32_MAX;
@@ -603,7 +680,7 @@ TEST(HbgAsyncControl, ZeroConditionSingleExecutionPermitsItsPendingSuccessor) {
     EXPECT_EQ(f.join().word, 0u);
     EXPECT_EQ(scheduler_async_pending::registered(f.join().word), 0u);
     EXPECT_FALSE(f.check(1));
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
 }
 
 TEST(HbgAsyncControl, LastSynchronousReturnHonorsAnEarlierPeersAsyncRegistration) {
@@ -623,7 +700,7 @@ TEST(HbgAsyncControl, LastSynchronousReturnHonorsAnEarlierPeersAsyncRegistration
         slot.state = SchedulerDispatchSlotState::EXECUTING;
         f.bind_package(worker);
         ASSERT_TRUE(
-            (scheduler_complete_own_slot<true, true>(f.graph.graph(), f.base(), local, f.storage.run_control, 0, 0))
+            (scheduler_complete_lane_execution<true>(f.graph.graph(), f.base(), local, f.storage.run_control, 0, 0))
         );
         EXPECT_NE(
             scheduler_completion_task_state(f.task_control(0)->completion_state),
@@ -633,7 +710,8 @@ TEST(HbgAsyncControl, LastSynchronousReturnHonorsAnEarlierPeersAsyncRegistration
     EXPECT_TRUE(scheduler_async_pending::closed(f.join().word));
     EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
     f.signal[0] = 1;
-    ASSERT_TRUE(f.check(0));
+    EXPECT_FALSE(f.check(0));
+    ASSERT_TRUE(f.check(1));
     EXPECT_EQ(
         scheduler_completion_task_state(f.task_control(0)->completion_state),
         static_cast<int64_t>(SchedulerTaskState::DONE)
@@ -669,7 +747,7 @@ TEST(HbgAsyncControl, OpenReservationFailsSealWithoutRegisteringPendingWork) {
     ASSERT_NE(reserve_conditions(writer, 1).serial, 0u);
     EXPECT_FALSE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
     EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 0u);
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::FAILED);
+    EXPECT_NE(f.workers[0].error_code, 0);
 }
 
 TEST(HbgAsyncControl, UnmappedExecutionClearsThePreviousGroupHandle) {
@@ -708,7 +786,7 @@ TEST(HbgAsyncControl, BoundGroupRebuildUsesPrivateIndexInsteadOfKernelContext) {
     EXPECT_EQ(static_cast<AsyncPublicationState>(groups[0].state), AsyncPublicationState::OPEN);
     EXPECT_EQ(static_cast<AsyncPublicationState>(groups[index].state), AsyncPublicationState::SEALED);
     EXPECT_EQ(scheduler_async_pending::registered(f.join().word), 1u);
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease(index).word), SchedulerAsyncPhase::RUNNABLE);
+    EXPECT_EQ(f.workers[0].pending_group, index);
 }
 
 TEST(HbgAsyncControl, ResidentBoundSealPreservesMutableRegistrationFailures) {
@@ -740,109 +818,41 @@ TEST(HbgAsyncControl, ResidentBoundSealPreservesMutableRegistrationFailures) {
 TEST(HbgAsyncControl, ZeroWorkSkipsServiceAndActivationIsVisibleToOtherWorkers) {
     AsyncFixture f(1);
     EXPECT_FALSE(scheduler_async_work_activated(&f.workers[1]));
-    f.workers[1].business_returns = 4;
+    EXPECT_FALSE(scheduler_async_service_due(f.workers[1]));
     bool progress = true;
-    ASSERT_TRUE(
-        scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(1), f.storage.run_control, 0, progress)
-    );
+    ASSERT_TRUE(scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(1), f.storage.run_control, progress));
     EXPECT_FALSE(progress);
-    EXPECT_EQ(f.workers[1].check_service_countdown, 0u);
-    EXPECT_EQ(f.workers[1].business_returns, 0u);
     const auto writer = f.start();
     f.register_counter(writer);
     ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
     EXPECT_TRUE(scheduler_async_work_activated(&f.workers[0]));
     EXPECT_TRUE(scheduler_async_work_activated(&f.workers[1]));
     EXPECT_TRUE(scheduler_async_work_activated(&f.workers[2]));
+    EXPECT_FALSE(scheduler_async_service_due(f.workers[1]));
+    EXPECT_TRUE(scheduler_async_service_due(f.workers[0]));
 }
 
 TEST(HbgAsyncControl, NoActivityCannotMaskALocalRegistrationFailure) {
     AsyncFixture f(1);
     f.workers[0].failed_task_ref = 0;
     f.workers[0].error_code = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
-    f.workers[0].idle_probe_countdown = SCHEDULER_ASYNC_IDLE_PROBE_INTERVAL - 1;
     EXPECT_TRUE(scheduler_async_service_due(f.workers[0]));
     bool progress = true;
-    EXPECT_FALSE(
-        scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, progress)
-    );
+    EXPECT_FALSE(scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(), f.storage.run_control, progress));
     EXPECT_FALSE(progress);
     EXPECT_NE(scheduler_read_error(f.storage.run_control), 0u);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 0u);
-}
-
-TEST(HbgAsyncControl, ColdIdleDiscoveryIsBoundedAndConsumerAcquisitionDoesNotWaitForIt) {
-    AsyncFixture f(1);
-    bool progress = false;
-    for (uint32_t worker : {1u, 2u}) {
-        ASSERT_TRUE(scheduler_async_service_due(f.workers[worker]));
-        ASSERT_TRUE(scheduler_service_async_slice(
-            f.graph.graph(), f.base(), f.local(worker), f.storage.run_control, 0, progress
-        ));
-        EXPECT_FALSE(progress);
-    }
-    const auto writer = f.start();
-    f.register_counter(writer, 0);
-    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-    ASSERT_TRUE(f.close());
-    EXPECT_GT(f.workers[2].idle_probe_countdown, 0u);
-    EXPECT_TRUE(scheduler_async_work_activated(&f.workers[2]));
-    EXPECT_TRUE(scheduler_async_service_due(f.workers[2]));
-    uint32_t probes = 0;
-    for (uint32_t opportunity = 0; opportunity < SCHEDULER_ASYNC_IDLE_PROBE_INTERVAL; ++opportunity) {
-        if (!scheduler_async_service_due(f.workers[1])) continue;
-        ++probes;
-        ASSERT_TRUE(
-            scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(1), f.storage.run_control, 0, progress)
-        );
-    }
-    EXPECT_EQ(probes, 1u);
-    EXPECT_TRUE(progress);
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::TERMINAL);
-}
-
-TEST(HbgAsyncControl, BusinessReturnsBypassColdIdleDiscoveryDelay) {
-    AsyncFixture f(1);
-    bool progress = false;
-    ASSERT_TRUE(scheduler_async_service_due(f.workers[1]));
-    ASSERT_TRUE(
-        scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(1), f.storage.run_control, 0, progress)
-    );
-    const auto writer = f.start();
-    f.register_counter(writer, 0);
-    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-    ASSERT_GT(f.workers[1].idle_probe_countdown, 0u);
-    f.workers[1].business_returns = 4;
-    EXPECT_TRUE(scheduler_async_service_due(f.workers[1]));
-    EXPECT_TRUE(
-        scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(1), f.storage.run_control, 0, progress)
-    );
-    EXPECT_TRUE(progress);
-    EXPECT_EQ(f.workers[1].business_returns, 0u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 0u);
 }
 
 TEST(HbgAsyncControl, ContinuousBusinessReturnsServiceCheckAndFinishBeforeWorkRunsOut) {
     AsyncFixture f(2);
     f.graph.executable(1, 0, {0});
-    const auto writer = f.start();
-    f.register_counter(writer, 0);
-    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-    ASSERT_TRUE(f.close());
-    constexpr uint32_t returns = 64;
-    uint32_t completed = 0;
-    for (; completed < returns; ++completed) {
-        ++f.workers[1].business_returns;
-        if (f.workers[1].business_returns < 4) continue;
-        ASSERT_TRUE(scheduler_async_service_due(f.workers[1]));
-        bool progress = false;
-        ASSERT_TRUE(
-            scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(1), f.storage.run_control, 0, progress)
-        );
-        EXPECT_EQ(f.workers[1].business_returns, 0u);
-        if (f.done()) break;
-    }
-    ASSERT_LT(completed, returns);
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::TERMINAL);
+    ASSERT_NO_FATAL_FAILURE(f.run_single_block_producer());
+    ASSERT_TRUE(scheduler_async_service_due(f.workers[0]));
+    bool progress = false;
+    ASSERT_TRUE(scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(), f.storage.run_control, progress));
+    EXPECT_TRUE(progress);
+    EXPECT_FALSE(scheduler_async_service_due(f.workers[0]));
     int64_t consumer = SCHEDULER_TASK_REF_INVALID;
     ASSERT_TRUE(f.select_execution(&consumer));
     EXPECT_EQ(consumer, 1);
@@ -891,34 +901,20 @@ TEST(HbgAsyncControl, UnusedRecordsRemainUntouchedByInitializationAndZeroWaitExe
     }));
 }
 
-TEST(HbgAsyncControl, DuplicateSealCannotReinitializeAnOwnedCheckLease) {
-    for (bool mapped : {false, true}) {
-        SCOPED_TRACE(mapped);
-        AsyncFixture f(1);
-        uint32_t notification = 0;
-        if (mapped)
-            scheduler_state_at<SchedulerAsyncDirectoryWord>(f.base(), f.plan.layout.check_directory_offset)[0]
-                .notification_addresses[0] = reinterpret_cast<uint64_t>(&notification);
-        const auto writer = f.start();
-        f.register_counter(writer);
-        ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-        ASSERT_EQ(
-            scheduler_async_lease_try_claim(f.group_lease(), f.group_lease().word).result,
-            SchedulerAsyncLeaseResult::SUCCESS
-        );
-        const uint64_t owned = f.group_lease().word;
-        EXPECT_FALSE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-        EXPECT_EQ(f.group_lease().word, owned);
-        EXPECT_EQ(f.task_control(0)->completion_state, scheduler_completion_encode(1, 1, 2));
-        EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
-    }
+TEST(HbgAsyncControl, DuplicateSealCannotDuplicateThePendingGroup) {
+    AsyncFixture f(1);
+    const auto writer = f.start();
+    f.register_counter(writer);
+    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, writer));
+    EXPECT_FALSE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, writer));
+    EXPECT_EQ(f.workers[0].pending_group, writer.group_index);
+    EXPECT_EQ(f.workers[0].queued_head, ASYNC_INVALID_INDEX);
+    EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
 }
 
-TEST(HbgAsyncControl, MappedDirectoryCannotGrantAnotherCheckAfterTerminalPublication) {
+TEST(HbgAsyncControl, OnlyTheRegisteringWorkerIssuesConditionCreditOnce) {
     AsyncFixture f(1);
-    uint32_t notification = 0, credits = 0;
-    auto *directory = scheduler_state_at<SchedulerAsyncDirectoryWord>(f.base(), f.plan.layout.check_directory_offset);
-    directory[0].notification_addresses[0] = reinterpret_cast<uint64_t>(&notification);
+    uint32_t credits = 0;
     auto *counter =
         scheduler_state_at<SchedulerTaskCompletionCounter>(f.base(), f.storage.layout.completion_counters_offset);
     counter[0] = {reinterpret_cast<uint64_t>(&credits), reinterpret_cast<uint64_t>(&credits), 2, 2};
@@ -926,17 +922,13 @@ TEST(HbgAsyncControl, MappedDirectoryCannotGrantAnotherCheckAfterTerminalPublica
         worker.completion_counters_offset = f.storage.layout.completion_counters_offset;
     f.register_counter(f.start(), 0);
     ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-    ASSERT_EQ(notification, 1u);
-    ASSERT_TRUE(f.check(1));
-    EXPECT_EQ(notification, 0u);
+    EXPECT_FALSE(f.check(1));
+    EXPECT_EQ(credits, 0u);
+    ASSERT_TRUE(f.check(0));
     EXPECT_EQ(credits, 1u);
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::TERMINAL);
-    const auto owned = scheduler_async_lease_encode(1, SchedulerAsyncPhase::OWNED);
-    EXPECT_EQ(scheduler_async_lease_finish(f.group_lease(), owned).result, SchedulerAsyncLeaseResult::OWNERSHIP_LOST);
-    notification = 1;  // A reader can still observe the bit before CLR arrives.
+    EXPECT_FALSE(f.check(0));
     EXPECT_FALSE(f.check(2));
     EXPECT_EQ(credits, 1u);
-    EXPECT_EQ(notification, 1u);
     EXPECT_EQ(f.join().word, 0u);
 }
 
@@ -959,7 +951,7 @@ TEST(HbgAsyncControl, FirstRegistrantWithholdsItsPhysicalReturnUntilTheTaskMarke
                 scheduler_contribute_returns(f.task_control(0), 1, &previous), SchedulerSubtaskFinishResult::PARTIAL
             );
             EXPECT_EQ(f.task_control(0)->completion_state, scheduler_completion_encode(2, 1, 1));
-            ASSERT_TRUE(f.check(2));
+            ASSERT_TRUE(f.check(1));
             EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
             EXPECT_FALSE(f.done());
         });
@@ -972,7 +964,7 @@ TEST(HbgAsyncControl, FirstRegistrantWithholdsItsPhysicalReturnUntilTheTaskMarke
     ASSERT_TRUE(f.close());
     EXPECT_FALSE(f.done());
     f.signal[0] = 1;
-    ASSERT_TRUE(f.check(1));
+    ASSERT_TRUE(f.check(0));
     EXPECT_TRUE(f.done());
 }
 
@@ -990,7 +982,7 @@ TEST(HbgAsyncControl, DifferentConditionCountsShareOneTaskMarkerUntilFinish) {
     for (uint32_t signal = 0; signal < 3; ++signal)
         f.signal[signal] = 1;
     for (uint32_t probe = 0; probe < 3; ++probe)
-        (void)f.check(0);
+        (void)f.check(1);
     EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
     EXPECT_EQ(f.task_control(0)->completion_state, scheduler_completion_encode(2, 1, 2));
     ASSERT_EQ(f.return_next(0, f.local(2)), SchedulerSubtaskFinishResult::TASK_LAST_DEFERRED);
@@ -999,11 +991,11 @@ TEST(HbgAsyncControl, DifferentConditionCountsShareOneTaskMarkerUntilFinish) {
     EXPECT_FALSE(f.check(0));
     f.signal[3] = 1;
     for (uint32_t probe = 0; probe < 2; ++probe)
-        (void)f.check(0);
+        (void)f.check(2);
     ASSERT_EQ(scheduler_async_pending::pending(f.join().word), 0u);
     EXPECT_TRUE(f.done());
     EXPECT_FALSE(f.check(2));
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     EXPECT_TRUE(scheduler_completion_done(f.task_control(0)->completion_state));
 }
 
@@ -1018,8 +1010,8 @@ TEST(HbgAsyncControl, InvalidDebtCarryCannotPublishAGroupOrBecomeLogicalDone) {
     EXPECT_EQ(f.task_control(0)->completion_state, invalid);
     EXPECT_FALSE(scheduler_completion_done(f.task_control(0)->completion_state));
     EXPECT_EQ(scheduler_async_pending::registered(f.join().word), 1u);
-    EXPECT_EQ(f.group_lease().word, kUnused);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 0u);
+    EXPECT_EQ(f.workers[0].pending_group, ASYNC_INVALID_INDEX);
+    EXPECT_EQ(f.storage.completed_gm_records(), 0u);
 }
 
 TEST(HbgAsyncControl, InvalidCreditSnapshotCannotGrantRegistration) {
@@ -1059,7 +1051,7 @@ TEST(HbgAsyncControl, ASettledWaitStillCannotFinishBeforeZeroMembersRelease) {
     const auto writer = f.start();
     f.register_counter(writer, 0);
     ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-    EXPECT_TRUE(f.check(1));
+    EXPECT_TRUE(f.check(0));
     EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 0u);
     EXPECT_FALSE(f.check(2));
     for (uint32_t block = 0; block < 2; ++block) {
@@ -1076,81 +1068,118 @@ TEST(HbgAsyncControl, ASettledWaitStillCannotFinishBeforeZeroMembersRelease) {
     EXPECT_TRUE(f.done());
 }
 
-TEST(HbgAsyncControl, LeaseSnapshotsRequireCasOwnershipAndRefreshAfterRelease) {
-    SchedulerAsyncLease lease;
-    scheduler_async_lease_initialize(lease);
-    const uint64_t first_runnable = lease.word;
-    const auto first = scheduler_async_detail::claim_observed(lease, first_runnable);
-    ASSERT_EQ(first.result, SchedulerAsyncLeaseResult::SUCCESS);
-    EXPECT_EQ(
-        scheduler_async_detail::claim_observed(lease, first_runnable).result, SchedulerAsyncLeaseResult::CONTENDED
-    );
-    EXPECT_EQ(lease.word, first.word);
-    ASSERT_EQ(scheduler_async_lease_release(lease, first.word).result, SchedulerAsyncLeaseResult::SUCCESS);
-    const uint64_t second_runnable = lease.word;
-    EXPECT_EQ(
-        scheduler_async_detail::claim_observed(lease, first.word).result, SchedulerAsyncLeaseResult::NOT_RUNNABLE
-    );
-    EXPECT_EQ(lease.word, second_runnable);
-    const auto second = scheduler_async_detail::claim_observed(lease, scheduler_async_lease_load(lease));
-    ASSERT_EQ(second.result, SchedulerAsyncLeaseResult::SUCCESS);
-    EXPECT_EQ(scheduler_async_lease_generation(second.word), 2u);
-    ASSERT_EQ(scheduler_async_lease_release(lease, second.word).result, SchedulerAsyncLeaseResult::SUCCESS);
-    const auto third = scheduler_async_detail::claim_observed(lease, first_runnable);
-    ASSERT_EQ(third.result, SchedulerAsyncLeaseResult::SUCCESS);
-    EXPECT_EQ(scheduler_async_lease_generation(third.word), 3u);
-    ASSERT_EQ(scheduler_async_lease_release(lease, third.word).result, SchedulerAsyncLeaseResult::SUCCESS);
-    EXPECT_EQ(scheduler_async_detail::claim_observed(lease, 0).result, SchedulerAsyncLeaseResult::INVALID_WORD);
-    const auto fourth = scheduler_async_detail::claim_observed(lease, scheduler_async_lease_load(lease));
-    ASSERT_EQ(fourth.result, SchedulerAsyncLeaseResult::SUCCESS);
-    EXPECT_EQ(scheduler_async_lease_generation(fourth.word), 4u);
-}
-
 TEST(HbgAsyncControl, OwnedCheckProgressRemainsWithItsCurrentObserver) {
     AsyncFixture f;
     const auto writer = f.start();
     f.register_counter(writer);
     ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, writer));
-    const auto owner = scheduler_async_lease_try_claim(f.group_lease(), f.group_lease().word);
-    ASSERT_EQ(owner.result, SchedulerAsyncLeaseResult::SUCCESS);
-    auto *progress = scheduler_state_at<SchedulerAsyncGroupProgress>(f.base(), f.plan.layout.group_progress_offset);
-    const SchedulerAsyncGroupProgress before = *progress;
-    for (uint32_t pass = 0; pass < 2; ++pass) {
-        EXPECT_FALSE(f.check(1));
-        EXPECT_EQ(f.group_lease().word, owner.word);
-        EXPECT_EQ(std::memcmp(progress, &before, sizeof(before)), 0);
-    }
-    ASSERT_EQ(scheduler_async_lease_release(f.group_lease(), owner.word).result, SchedulerAsyncLeaseResult::SUCCESS);
-    f.signal[0] = 1;
-    EXPECT_TRUE(f.check(1));
-}
-
-TEST(HbgAsyncControl, DirectoryTailWrapDoesNotStarveEarlierPendingGroups) {
-    std::vector<AsyncTaskPlanInput> inputs;
-    for (uint32_t task = 0; task < 65; ++task)
-        inputs.push_back(async_task(task));
-    AsyncFixture f(65, inputs);
-    auto first = f.start(0);
-    f.register_counter(first, 0);
-    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-    f.workers[1].check_cursor = 64;
+    const auto *spill = scheduler_state_at<SchedulerAsyncGroupProgress>(f.base(), f.plan.layout.group_progress_offset);
+    const auto before = *spill;
+    EXPECT_FALSE(f.check(0));
     EXPECT_FALSE(f.check(1));
-    EXPECT_EQ(f.workers[1].check_cursor, 0u);
-    EXPECT_TRUE(f.check(1));
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease(0).word), SchedulerAsyncPhase::TERMINAL);
+    f.signal[0] = 1;
+    EXPECT_FALSE(f.check(2));
+    EXPECT_TRUE(f.check(0));
+    EXPECT_EQ(std::memcmp(spill, &before, sizeof(before)), 0);
 }
 
-TEST(HbgAsyncControl, LowPendingGroupCannotStarveReadyGroupInTheSameDirectoryWord) {
-    AsyncFixture f(2, {async_task(0), async_task(1)});
-    for (uint32_t task = 0; task < 2; ++task) {
-        const auto writer = f.start(task);
-        f.register_counter(writer, task == 0 ? 1 : 0);
-        ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], task, 0, 0, f.executions[0]));
+TEST(HbgAsyncControl, SingleCounterPendingRetryIssuesOneBypassLoad) {
+    AsyncFixture f(1);
+    f.register_counter(f.start(), 2);
+    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
+    bool progress = false;
+    ASSERT_TRUE(f.service(progress));
+    ASSERT_FALSE(progress);
+
+    auto buffer = std::make_unique<SchedulerActivityBuffer>();
+    auto records = std::make_unique<SchedulerScalarStorageSlot[]>(2 * SCHEDULER_SCALAR_RECORD_CAPACITY);
+    SchedulerScalarTrace trace;
+    trace.buffer = buffer.get();
+    trace.records = records.get();
+    trace.window_start = scheduler_cycles();
+    f.signal[0] = UINT32_MAX;
+    {
+        SchedulerScalarBinding binding;
+        binding.attach(&trace);
+        ASSERT_TRUE(f.service(progress));
     }
-    EXPECT_FALSE(f.check());
-    EXPECT_TRUE(f.check());
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease(0).word), SchedulerAsyncPhase::RUNNABLE);
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease(1).word), SchedulerAsyncPhase::TERMINAL);
+    EXPECT_FALSE(progress);
+    const uint32_t pending_end = trace.storage_slots;
+    f.signal[0] = 2;
+    ASSERT_TRUE(f.service(progress, 1));
+    EXPECT_FALSE(progress);
+    {
+        SchedulerScalarBinding binding;
+        binding.attach(&trace);
+        ASSERT_TRUE(f.service(progress));
+    }
+    EXPECT_TRUE(progress);
+    EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 0u);
+
+    std::vector<SchedPhaseKind> pending_loads;
+    uint32_t ready_signal_reads = 0;
+    uint32_t cursor = 0;
+    while (cursor < trace.storage_slots) {
+        bool pending = cursor < pending_end;
+        SchedulerScalarRecord record{};
+        ASSERT_TRUE(scheduler_decode_scalar_storage(trace.records, trace.storage_slots, cursor, record));
+        auto kind = static_cast<SchedPhaseKind>(record.kind & 0xffffU);
+        if (pending && (kind == SchedPhaseKind::ScalarBypassLoad || kind == SchedPhaseKind::ScalarGmLoad ||
+                        kind == SchedPhaseKind::ScalarCntNotifyLoad))
+            pending_loads.insert(pending_loads.end(), record.count, kind);
+        if (!pending && kind == SchedPhaseKind::ScalarBypassLoad) ready_signal_reads += record.count;
+    }
+    EXPECT_EQ(trace.dropped, 0u);
+    EXPECT_EQ(pending_loads, std::vector<SchedPhaseKind>{SchedPhaseKind::ScalarBypassLoad});
+    EXPECT_EQ(ready_signal_reads, 1u);
+}
+
+TEST(HbgAsyncControl, ReadyCounterRetryHonorsWorkerErrorBeforePublishingCredit) {
+    AsyncFixture f(1);
+    uint32_t credits = 0;
+    auto *counter =
+        scheduler_state_at<SchedulerTaskCompletionCounter>(f.base(), f.storage.layout.completion_counters_offset);
+    counter[0] = {reinterpret_cast<uint64_t>(&credits), reinterpret_cast<uint64_t>(&credits), 2, 2};
+    f.workers[0].completion_counters_offset = f.storage.layout.completion_counters_offset;
+    f.register_counter(f.start());
+    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
+    bool progress = false;
+    ASSERT_TRUE(f.service(progress));
+    ASSERT_FALSE(progress);
+
+    f.storage.run_control->worker_errors[f.local()->worker_id()].status =
+        static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
+    f.signal[0] = 1;
+    EXPECT_FALSE(f.service(progress));
+    EXPECT_EQ(credits, 0u);
+    EXPECT_FALSE(f.done());
+}
+
+TEST(HbgAsyncControl, PendingHeadCannotStarveReadyQueuedGroup) {
+    AsyncFixture f(2, {async_task(0), async_task(1)});
+    f.register_counter(f.start(0), 3, 0);
+    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
+    bool progress = false;
+    ASSERT_TRUE(f.service(progress));
+    ASSERT_FALSE(progress);
+
+    f.register_counter(f.start(1), 1, 1);
+    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 1, 0, 0, f.executions[0]));
+    f.signal[1] = 1;
+    ASSERT_TRUE(f.service(progress));
+    EXPECT_FALSE(progress);
+    ASSERT_TRUE(f.service(progress));
+    EXPECT_TRUE(progress);
+    EXPECT_EQ(f.workers[0].pending_group, 0u);
+    EXPECT_EQ(f.workers[0].queued_head, ASYNC_INVALID_INDEX);
+    EXPECT_EQ(scheduler_async_pending::pending(f.join(1).word), 0u);
+    f.signal[0] = 1;
+    ASSERT_TRUE(f.service(progress));
+    EXPECT_FALSE(progress);
+    f.signal[0] = 3;
+    ASSERT_TRUE(f.service(progress));
+    EXPECT_TRUE(progress);
+    EXPECT_EQ(scheduler_async_pending::pending(f.join(0).word), 0u);
 }
 
 TEST(HbgAsyncControl, TwoWaitersReleaseTheirOwnersWhileProducersAwaitInput) {
@@ -1167,7 +1196,7 @@ TEST(HbgAsyncControl, TwoWaitersReleaseTheirOwnersWhileProducersAwaitInput) {
 
     const auto begin = [&](SchedulerLocalState *local, uint32_t slot) {
         bool permit = false;
-        return scheduler_can_enter_execution(f.graph.graph(), f.base(), local, f.storage.run_control, slot, &permit) &&
+        return hbg_test_check_ready_order(f.graph.graph(), f.base(), local, f.storage.run_control, slot, &permit) &&
                permit && hbg_test_begin_execution(local, slot);
     };
     // Two independently schedulable AIVs own the data-producing input blocks.
@@ -1176,7 +1205,7 @@ TEST(HbgAsyncControl, TwoWaitersReleaseTheirOwnersWhileProducersAwaitInput) {
         auto *peer = f.local(i + 1);
         bool failed = false;
         for (uint32_t visit = 0; visit < 6 && input_slots[i] == UINT32_MAX; ++visit)
-            scheduler_fill_own_slots(
+            scheduler_find_local_execution(
                 f.graph.graph(), f.base(), peer, f.storage.run_control, 0, &failed, &input_slots[i]
             );
         ASSERT_FALSE(failed);
@@ -1193,7 +1222,9 @@ TEST(HbgAsyncControl, TwoWaitersReleaseTheirOwnersWhileProducersAwaitInput) {
         ASSERT_TRUE(begin(f.local(), slot));
         f.register_counter(f.start(task), 1, i);
         ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], task, 0, 0, f.executions[0]));
-        ASSERT_TRUE(scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0));
+        ASSERT_TRUE(
+            scheduler_complete_lane_execution(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0)
+        );
         EXPECT_EQ(f.local()->execution_at(slot).state, SchedulerDispatchSlotState::FREE);
         EXPECT_EQ(scheduler_async_pending::pending(f.join(i).word), 1u);
     }
@@ -1203,15 +1234,15 @@ TEST(HbgAsyncControl, TwoWaitersReleaseTheirOwnersWhileProducersAwaitInput) {
     ASSERT_EQ(slot, UINT32_MAX);
     EXPECT_EQ(scheduler_execution_token_count(f.local()), std::min(2u, SCHEDULER_EXECUTION_TOKEN_COUNT));
     const auto fixed = f.local()->execution_tokens[0].prepared;
-    EXPECT_EQ(f.local()->execution_tokens[0].phase, SchedulerExecutionTokenPhase::WAIT_FANIN);
+    EXPECT_EQ(f.local()->execution_tokens[0].state, SchedulerDispatchSlotState::FILLING);
     EXPECT_FALSE(f.check());
     EXPECT_FALSE(f.check());
 
     // The second AIV signals independently of the AIC waiting for the first AIV.
     __atomic_store_n(&f.signal[1], 1u, __ATOMIC_RELEASE);
-    ASSERT_TRUE(
-        scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(2), f.storage.run_control, input_slots[1], 0)
-    );
+    ASSERT_TRUE(scheduler_complete_lane_execution(
+        f.graph.graph(), f.base(), f.local(2), f.storage.run_control, input_slots[1], 0
+    ));
     for (uint32_t i = 0; i < 4; ++i)
         f.check();
     EXPECT_TRUE(scheduler_completion_done(f.task_control(first_wait + 1)->completion_state));
@@ -1219,9 +1250,9 @@ TEST(HbgAsyncControl, TwoWaitersReleaseTheirOwnersWhileProducersAwaitInput) {
     EXPECT_EQ(f.local()->execution_tokens[0].prepared.execution_index, fixed.execution_index);
     EXPECT_EQ(f.local()->execution_tokens[0].prepared.claimed_state, fixed.claimed_state);
 
-    ASSERT_TRUE(
-        scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(1), f.storage.run_control, input_slots[0], 0)
-    );
+    ASSERT_TRUE(scheduler_complete_lane_execution(
+        f.graph.graph(), f.base(), f.local(1), f.storage.run_control, input_slots[0], 0
+    ));
     std::set<int64_t> ran;
     for (uint32_t i = 0; i < 2; ++i) {
         int64_t task = -1;
@@ -1230,12 +1261,14 @@ TEST(HbgAsyncControl, TwoWaitersReleaseTheirOwnersWhileProducersAwaitInput) {
         ASSERT_TRUE(ran.insert(task).second);
         ASSERT_TRUE(begin(f.local(), slot));
         if (task == producers[0]) __atomic_store_n(&f.signal[0], 1u, __ATOMIC_RELEASE);
-        ASSERT_TRUE(scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0));
+        ASSERT_TRUE(
+            scheduler_complete_lane_execution(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0)
+        );
     }
     for (uint32_t i = 0; i < 4; ++i)
         f.check();
     EXPECT_TRUE(scheduler_completion_done(f.task_control(first_wait)->completion_state));
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 6u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 6u);
     EXPECT_EQ(scheduler_read_error(f.storage.run_control), 0u);
 }
 
@@ -1261,24 +1294,22 @@ TEST(HbgAsyncControl, MoreWaitersThanWorkerSlotsLeavePublisherRunnableAndTermina
         slot.subtask_slot = 0;
         slot.state = SchedulerDispatchSlotState::EXECUTING;
         f.bind_package();
-        ASSERT_TRUE(scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0));
+        ASSERT_TRUE(
+            scheduler_complete_lane_execution(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, 0)
+        );
         EXPECT_EQ(slot.state, SchedulerDispatchSlotState::FREE);
         EXPECT_EQ(
             scheduler_completion_task_state(f.task_control(task)->completion_state),
             static_cast<int64_t>(SchedulerTaskState::BLOCKED)
         );
     }
-    // Each observer can acquire records released by another observer. An
-    // unmet condition releases its lease and advances past that record.
-    for (uint32_t worker = 0; worker < worker_count; ++worker) {
-        for (uint32_t task = 0; task < waiter_count; ++task) {
-            ASSERT_FALSE(f.check(worker));
-            EXPECT_EQ(f.workers[worker].check_cursor, (task + 1) % waiter_count);
-            EXPECT_EQ(scheduler_async_lease_phase(f.group_lease(task).word), SchedulerAsyncPhase::RUNNABLE);
-        }
-        EXPECT_FALSE(f.check(worker));
+    for (uint32_t task = 0; task < waiter_count; ++task) {
+        EXPECT_EQ(f.workers[0].pending_group, task);
+        EXPECT_FALSE(f.check(0));
+        EXPECT_FALSE(f.check(1));
+        EXPECT_FALSE(f.check(2));
     }
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 0u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 0u);
 
     // Exercise the real dispatch and async entry contracts for the ordinary
     // publisher; signal stores stand in for its kernel body in this CPU test.
@@ -1296,7 +1327,7 @@ TEST(HbgAsyncControl, MoreWaitersThanWorkerSlotsLeavePublisherRunnableAndTermina
         __atomic_store_n(&f.signal[task], 1u, __ATOMIC_RELEASE);
     ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], publisher, 0, 0, writer));
     ASSERT_TRUE(
-        scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot_index, 0)
+        scheduler_complete_lane_execution(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot_index, 0)
     );
 
     for (uint32_t step = 0; step < waiter_count * worker_count; ++step) {
@@ -1316,26 +1347,54 @@ TEST(HbgAsyncControl, MoreWaitersThanWorkerSlotsLeavePublisherRunnableAndTermina
         static_cast<int64_t>(SchedulerTaskState::BLOCKED)
     );
     EXPECT_EQ(scheduler_async_pending::pending(f.join(waiter_count - 1).word), 1u);
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease(waiter_count - 1).word), SchedulerAsyncPhase::RUNNABLE);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), waiter_count);
+    EXPECT_EQ(f.workers[0].pending_group, waiter_count - 1);
+    EXPECT_EQ(f.storage.completed_gm_records(), waiter_count);
     EXPECT_EQ(scheduler_read_error(f.storage.run_control), 0u);
 }
 
-TEST(HbgAsyncControl, CheckBudgetAndSatisfiedMaskSurviveObserverMigration) {
+TEST(HbgAsyncControl, CheckBudgetAndSatisfiedMaskSurviveOwnerRevisits) {
     AsyncFixture f(1, {async_task(0, 1, LaneMask::aic(), 64)});
     const auto writer = f.start();
     for (uint32_t condition = 0; condition < 64; ++condition)
         f.register_counter(writer, 0);
     ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
     for (uint32_t round = 0; round < 8; ++round) {
-        EXPECT_TRUE(f.check(round % 3, 8));
-        const auto *state =
-            scheduler_state_at<SchedulerAsyncGroupProgress>(f.base(), f.plan.layout.group_progress_offset);
-        EXPECT_EQ(__builtin_popcountll(state->pending_mask), static_cast<int>((7 - round) * 8));
-        if (round != 7) EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::RUNNABLE);
+        EXPECT_FALSE(f.check(1, 8));
+        EXPECT_TRUE(f.check(0, 8));
+        if (round < 7) EXPECT_EQ(__builtin_popcountll(f.workers[0].pending_mask), static_cast<int>((7 - round) * 8));
     }
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::TERMINAL);
+    EXPECT_FALSE(scheduler_async_service_due(f.workers[0]));
     EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 0u);
+}
+
+TEST(HbgAsyncControl, CurrentGroupPublishesConditionProgressWithoutCountingPolls) {
+    AsyncFixture f(1, {async_task(0, 1, LaneMask::aic(), 3)});
+    const auto writer = f.start();
+    for (uint32_t i = 0; i < 3; ++i)
+        f.register_counter(writer, 1, i);
+    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
+    const auto &row = scheduler_state_at<SchedulerAsyncGroupProgress>(
+        f.base(), f.workers[0].layout->group_progress_offset
+    )[writer.group_index];
+    EXPECT_EQ(row.pending_mask, 7u);
+    EXPECT_EQ(row.condition_cursor, 0u);
+
+    f.signal[0] = 1;
+    ASSERT_TRUE(f.check(0, 1));
+    EXPECT_EQ(row.pending_mask, 6u);
+    EXPECT_EQ(row.condition_cursor, 1u);
+    EXPECT_FALSE(f.check(0, 1));
+    EXPECT_EQ(f.workers[0].condition_cursor, 2u);
+    EXPECT_EQ(row.pending_mask, 6u);
+    EXPECT_EQ(row.condition_cursor, 1u);
+
+    f.signal[2] = 1;
+    ASSERT_TRUE(f.check(0, 1));
+    EXPECT_EQ(row.pending_mask, 2u);
+    f.signal[1] = 1;
+    ASSERT_TRUE(f.check(0, 1));
+    EXPECT_EQ(row.pending_mask, 0u);
+    EXPECT_FALSE(scheduler_async_service_due(f.workers[0]));
 }
 
 TEST(HbgAsyncControl, FinishPermitsAllSuccessorsAndCountsOnce) {
@@ -1343,15 +1402,12 @@ TEST(HbgAsyncControl, FinishPermitsAllSuccessorsAndCountsOnce) {
     for (uint32_t task = 1; task < 12; ++task) {
         f.graph.executable(task, 0, {0});
     }
-    const auto writer = f.start();
-    f.register_counter(writer, 0);
-    ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-    ASSERT_TRUE(f.close());
-    EXPECT_TRUE(f.check(1));
+    ASSERT_NO_FATAL_FAILURE(f.run_single_block_producer());
+    EXPECT_TRUE(f.check(0));
     EXPECT_FALSE(f.check(0));
     EXPECT_FALSE(f.check(1));
     EXPECT_TRUE(f.done());
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     std::array<bool, 12> seen{};
     for (uint32_t count = 0; count < 11; ++count) {
         int64_t task = -1;
@@ -1362,11 +1418,13 @@ TEST(HbgAsyncControl, FinishPermitsAllSuccessorsAndCountsOnce) {
         EXPECT_FALSE(seen[task]);
         seen[task] = true;
         f.local()->execution_at(slot).state = SchedulerDispatchSlotState::EXECUTING;
-        ASSERT_TRUE(scheduler_complete_own_slot(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0));
+        ASSERT_TRUE(
+            scheduler_complete_lane_execution(f.graph.graph(), f.base(), f.local(), f.storage.run_control, slot, 0)
+        );
     }
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 12u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 12u);
     EXPECT_FALSE(f.check());
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 12u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 12u);
 }
 
 TEST(HbgAsyncControl, SignedCounterBoundariesRemainPendingBelowTheThreshold) {
@@ -1392,7 +1450,7 @@ TEST(HbgAsyncControl, SignedCounterBoundariesRemainPendingBelowTheThreshold) {
     }
 }
 
-TEST(HbgAsyncControl, NegativeCounterHandsOffUntilPublicationWithoutFailingTheRun) {
+TEST(HbgAsyncControl, NegativeCounterRemainsPendingUntilPublication) {
     AsyncFixture f(1);
     f.signal[0] = UINT32_MAX;  // INT32 -1 is below the supported threshold zero.
     const auto writer = f.start();
@@ -1408,12 +1466,12 @@ TEST(HbgAsyncControl, NegativeCounterHandsOffUntilPublicationWithoutFailingTheRu
         EXPECT_NE(completion.result, SchedulerAsyncCompletionResult::FINISH_OWNER);
         EXPECT_FALSE(progress);
         EXPECT_EQ(f.workers[worker].error_code, 0);
-        EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::RUNNABLE);
+        EXPECT_TRUE(scheduler_async_service_due(f.workers[0]));
         EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
     }
     f.signal[0] = 0;
-    EXPECT_TRUE(f.check(2));
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::TERMINAL);
+    EXPECT_TRUE(f.check(0));
+    EXPECT_FALSE(scheduler_async_service_due(f.workers[0]));
     EXPECT_TRUE(f.done());
     EXPECT_EQ(f.signal[0], 0u);
 }
@@ -1429,9 +1487,9 @@ TEST(HbgAsyncControl, CcuEventGatesResidentJoinUntilObservedAndCleared) {
     EXPECT_FALSE(f.check(1));
     EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
     event = 1;
-    EXPECT_TRUE(f.check(2));
+    EXPECT_TRUE(f.check(0));
     EXPECT_EQ(event, 0u);
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::TERMINAL);
+    EXPECT_FALSE(scheduler_async_service_due(f.workers[0]));
     EXPECT_TRUE(f.done());
 }
 
@@ -1449,9 +1507,9 @@ TEST(HbgAsyncControl, InvalidCounterAndMalformedRecordFailWithoutNormalCompletio
         bool progress = false;
         SchedulerAsyncCompletion completion{};
         EXPECT_FALSE(
-            scheduler_async_check_step(f.workers[1], 2, 8, SchedulerAsyncCompletionObserver{}, progress, completion)
+            scheduler_async_check_step(f.workers[0], 2, 8, SchedulerAsyncCompletionObserver{}, progress, completion)
         );
-        EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::FAILED);
+        EXPECT_NE(f.workers[0].error_code, 0);
         EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
     }
 }
@@ -1470,12 +1528,12 @@ TEST(HbgAsyncControl, CounterAndFullWidthSdmaRecordsMustBothCompleteAndAreNeverC
     ASSERT_TRUE(f.close());
     EXPECT_FALSE(f.check(1));
     f.signal[0] = 1;
-    EXPECT_TRUE(f.check(2));
+    EXPECT_TRUE(f.check(0));
     EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
     EXPECT_EQ(completed_post, UINT64_C(0xffffffff));
     completed_post = UINT64_C(0x100000003);
     EXPECT_TRUE(f.check(0));
-    EXPECT_EQ(scheduler_async_lease_phase(f.group_lease().word), SchedulerAsyncPhase::TERMINAL);
+    EXPECT_FALSE(scheduler_async_service_due(f.workers[0]));
     EXPECT_TRUE(f.done());
     EXPECT_EQ(completed_post, UINT64_C(0x100000003));
 }
@@ -1515,21 +1573,19 @@ TEST(HbgAsyncControl, OrdersFinalContributionBeforeClosureRmw) {
     EXPECT_TRUE(observed);
     EXPECT_FALSE(f.done());
     f.signal[0] = 1;
-    EXPECT_TRUE(f.check(1));
+    EXPECT_TRUE(f.check(0));
     EXPECT_TRUE(f.done());
 }
 
 TEST(HbgAsyncControl, JoinRmwOwnerCannotCompleteTwice) {
     AsyncFixture f(1);
-    uint32_t run_completed = 0;
-    f.storage.run_control->run_completed_read_address = reinterpret_cast<uint64_t>(&run_completed);
-    f.storage.run_control->run_completed_add_address = reinterpret_cast<uint64_t>(&run_completed);
     uint32_t notification = 0;
-    scheduler_state_at<uint64_t>(f.base(), f.storage.layout.done_notifications_offset)[0] =
-        reinterpret_cast<uint64_t>(&notification);
+    f.storage.contexts[2].completion_counters_offset = f.storage.layout.completion_counters_offset;
+    scheduler_state_at<SchedulerTaskCompletionCounter>(f.base(), f.storage.layout.completion_counters_offset)[0] =
+        scheduler_set_completion_source(reinterpret_cast<uint64_t>(&notification));
     f.register_counter(f.start(), 0);
     ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-    ASSERT_TRUE(f.check(1));
+    ASSERT_TRUE(f.check(0));
     ASSERT_TRUE(f.return_remaining(0, f.local(2)));
     const auto completion = scheduler_async_close_computation(&f.workers[2], 0, f.task_control(0)->completion_state);
     ASSERT_EQ(completion.result, SchedulerAsyncCompletionResult::FINISH_OWNER);
@@ -1540,11 +1596,11 @@ TEST(HbgAsyncControl, JoinRmwOwnerCannotCompleteTwice) {
     EXPECT_TRUE(f.done());
     EXPECT_EQ(notification, 1u);
     EXPECT_EQ(scheduler_cached_task_proof(f.local(2), 0), SchedulerTaskProof::DONE);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     EXPECT_FALSE(
         scheduler_async_complete_task(f.graph.graph(), f.base(), f.local(2), f.storage.run_control, completion)
     );
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     EXPECT_EQ(f.storage.run_control->error_site, static_cast<uint64_t>(SchedulerErrorSite::ASYNC_FINISH_FAILED));
 }
 
@@ -1554,7 +1610,7 @@ TEST(HbgAsyncControl, InvalidCompletionOwnerProofFailsRunWithoutPublishingDone) 
         AsyncFixture f(1);
         f.register_counter(f.start(), 0);
         ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
-        ASSERT_TRUE(f.check(1));
+        ASSERT_TRUE(f.check(0));
         ASSERT_TRUE(f.return_remaining(0, f.local(2)));
         auto completion = scheduler_async_close_computation(&f.workers[2], 0, f.task_control(0)->completion_state);
         ASSERT_EQ(completion.result, SchedulerAsyncCompletionResult::FINISH_OWNER);
@@ -1569,7 +1625,7 @@ TEST(HbgAsyncControl, InvalidCompletionOwnerProofFailsRunWithoutPublishingDone) 
         );
         EXPECT_FALSE(f.done());
         EXPECT_EQ(f.task_control(0)->completion_state, gate);
-        EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 0u);
+        EXPECT_EQ(f.storage.completed_gm_records(), 0u);
         EXPECT_NE(scheduler_read_error(f.storage.run_control), 0u);
         EXPECT_EQ(f.storage.run_control->error_site, static_cast<uint64_t>(SchedulerErrorSite::ASYNC_FINISH_FAILED));
     }
@@ -1582,32 +1638,16 @@ TEST(HbgAsyncControl, CheckCadenceAndBudgetRemainBoundedWhileItsOwnerFinishesInl
         f.register_counter(writer, 0);
     ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, 0, 0, f.executions[0]));
     ASSERT_TRUE(f.close());
-    f.workers[0].business_returns = 4;
-    auto *state = scheduler_state_at<SchedulerAsyncGroupProgress>(f.base(), f.plan.layout.group_progress_offset);
     bool progress = false;
-    ASSERT_TRUE(
-        scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, progress)
-    );
+    ASSERT_TRUE(scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(), f.storage.run_control, progress));
     EXPECT_TRUE(progress);
-    EXPECT_EQ(f.workers[0].business_returns, 0u);
-    EXPECT_EQ(f.workers[0].check_service_countdown, 1u);
-    EXPECT_EQ(__builtin_popcountll(state->pending_mask), 1);
+    EXPECT_EQ(__builtin_popcountll(f.workers[0].pending_mask), 1);
     EXPECT_FALSE(f.done());
-    const auto lease = f.group_lease().word;
-    ASSERT_TRUE(
-        scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, progress)
-    );
-    EXPECT_FALSE(progress);
-    EXPECT_EQ(f.group_lease().word, lease);
-    EXPECT_EQ(__builtin_popcountll(state->pending_mask), 1);
-    EXPECT_EQ(f.workers[0].check_service_countdown, 0u);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 0u);
-    ASSERT_TRUE(
-        scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(), f.storage.run_control, 0, progress)
-    );
+    EXPECT_EQ(f.storage.completed_gm_records(), 0u);
+    ASSERT_TRUE(scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(), f.storage.run_control, progress));
     EXPECT_TRUE(progress);
     EXPECT_TRUE(f.done());
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
 }
 
 TEST(HbgAsyncControl, ObserverFailureLatchesRunErrorAndOtherCoresCannotFinishNormally) {
@@ -1620,28 +1660,21 @@ TEST(HbgAsyncControl, ObserverFailureLatchesRunErrorAndOtherCoresCannotFinishNor
         scheduler_state_at<DeferredCompletionEntry>(f.base(), pto2::resident::detail::group(writer)->entries_offset);
     entry->expected_value = UINT32_MAX;
     bool progress = false;
-    EXPECT_FALSE(
-        scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(1), f.storage.run_control, 0, progress)
-    );
+    EXPECT_FALSE(scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(0), f.storage.run_control, progress));
     EXPECT_EQ(f.storage.run_control->error_site, static_cast<uint64_t>(SchedulerErrorSite::ASYNC_CHECK_FAILED));
     EXPECT_NE(scheduler_read_error(f.storage.run_control), 0u);
-    EXPECT_FALSE(
-        scheduler_service_async_slice(f.graph.graph(), f.base(), f.local(2), f.storage.run_control, 0, progress)
-    );
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 0u);
+    EXPECT_FALSE(f.done());
+    EXPECT_EQ(f.storage.completed_gm_records(), 0u);
     EXPECT_EQ(scheduler_async_pending::pending(f.join().word), 1u);
 }
 
 TEST(HbgAsyncControl, ConcurrentObserversAndBlockReleaseGrantOneFinish) {
     AsyncFixture f(1, {async_task(0, 16, LaneMask::all())});
-    uint32_t run_completed = 0;
-    f.storage.run_control->run_completed_read_address = reinterpret_cast<uint64_t>(&run_completed);
-    f.storage.run_control->run_completed_add_address = reinterpret_cast<uint64_t>(&run_completed);
     for (uint32_t block = 0; block < 16; ++block) {
         for (uint32_t lane = 0; lane < 3; ++lane) {
-            const auto writer = f.start(0, block, lane);
+            const auto writer = f.start(0, block, lane, lane);
             f.register_counter(writer);
-            ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[0], 0, block, lane, f.executions[0]));
+            ASSERT_TRUE(scheduler_async_seal_execution(&f.workers[lane], 0, block, lane, f.executions[lane]));
         }
     }
     SchedulerAsyncLocalState producer;
@@ -1661,9 +1694,7 @@ TEST(HbgAsyncControl, ConcurrentObserversAndBlockReleaseGrantOneFinish) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
             while (!failed.load(std::memory_order_acquire) && !f.done()) {
                 bool progress = false;
-                if (!scheduler_service_async_slice(
-                        f.graph.graph(), f.base(), local, f.storage.run_control, 0, progress
-                    ) ||
+                if (!scheduler_service_async_slice(f.graph.graph(), f.base(), local, f.storage.run_control, progress) ||
                     std::chrono::steady_clock::now() >= deadline) {
                     failed.store(true, std::memory_order_release);
                     break;
@@ -1688,7 +1719,7 @@ TEST(HbgAsyncControl, ConcurrentObserversAndBlockReleaseGrantOneFinish) {
     EXPECT_FALSE(failed.load());
     EXPECT_TRUE(scheduler_async_pending::ready_to_finish(f.join().word));
     EXPECT_EQ(scheduler_read_error(f.storage.run_control), 0u);
-    EXPECT_EQ(scheduler_test::resolved_count(f.storage.run_control), 1u);
+    EXPECT_EQ(f.storage.completed_gm_records(), 1u);
     EXPECT_TRUE(f.done());
 }
 

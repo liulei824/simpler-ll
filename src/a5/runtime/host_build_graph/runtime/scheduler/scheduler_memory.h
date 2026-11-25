@@ -17,6 +17,13 @@
 #include "scheduler_types.h"
 #include "scheduler_scalar_record.h"
 
+// Onboard Host validates the counter and notification mappings before publishing the image.
+#if defined(__CCE_AICORE__)
+inline constexpr bool SCHEDULER_REQUIRES_CNT_NOTIFY = true;
+#else
+inline constexpr bool SCHEDULER_REQUIRES_CNT_NOTIFY = false;
+#endif
+
 // Capture ordinary operands and address values by value at observer calls.
 // GM words retain reference captures so their accesses stay inside the timed
 // primitive, while caller temporaries do not escape through the callback.
@@ -98,6 +105,21 @@ static inline __aicore__ void scheduler_observe_data_cache(__gm__ void *address)
 #endif
 }
 
+static inline __aicore__ void scheduler_observe_input_cache(__gm__ SchedulerPreparedCall *call, uint8_t count) {
+    if (count == SCHEDULER_INPUT_CACHE_FULL || count > SCHEDULER_INPUT_CACHE_SPANS) {
+        scheduler_observe_data_cache(call);
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t last = call->input_cache_lines[i].last_line;
+        for (uint64_t line = call->input_cache_lines[i].first_line;; line += SCHEDULER_SCALAR_CACHE_LINE_BYTES) {
+            scheduler_invalidate_cache_line(reinterpret_cast<__gm__ void *>(line));
+            if (line == last) break;
+        }
+    }
+    scheduler_cache_barrier();
+}
+
 // A5 ld_dev bypasses the scalar DCache. A reliable snapshot grants no
 // exclusive ownership; mutations use the atomic wrappers below.
 // Ownership changes use the CAS/exchange/fetch wrappers below.
@@ -106,7 +128,7 @@ static inline __aicore__ void scheduler_observe_data_cache(__gm__ void *address)
 // build, whose implementation is a C++ atomic. An AICore reaches ordering
 // through explicit barriers instead, so the parameter is inert there.
 static inline __aicore__ int64_t scheduler_gm_query(__gm__ volatile int64_t &value, int order = __ATOMIC_ACQUIRE) {
-    return scheduler_scalar_memory_result(SchedPhaseKind::ScalarBypassLoad, [&value, order]() __aicore__ {
+    return scheduler_scalar_memory_result(SchedPhaseKind::ScalarGmLoad, [&value, order]() __aicore__ {
 #if defined(__CCE_AICORE__)
         (void)order;
         __gm__ int64_t *signed_address = const_cast<__gm__ int64_t *>(&value);
@@ -119,7 +141,7 @@ static inline __aicore__ int64_t scheduler_gm_query(__gm__ volatile int64_t &val
 }
 
 static inline __aicore__ uint64_t scheduler_gm_query(__gm__ volatile uint64_t &value, int order = __ATOMIC_ACQUIRE) {
-    return scheduler_scalar_memory_result(SchedPhaseKind::ScalarBypassLoad, [&value, order]() __aicore__ {
+    return scheduler_scalar_memory_result(SchedPhaseKind::ScalarGmLoad, [&value, order]() __aicore__ {
 #if defined(__CCE_AICORE__)
         (void)order;
         return static_cast<uint64_t>(__builtin_cce_ld_dev(const_cast<__gm__ uint64_t *>(&value), 0));
@@ -132,7 +154,7 @@ static inline __aicore__ uint64_t scheduler_gm_query(__gm__ volatile uint64_t &v
 // CntNotify exposes one 32-bit SET/read register. Never widen this access
 // into its neighbouring register, or run a cache maintenance instruction on it.
 static inline __aicore__ uint32_t scheduler_notify_query(__gm__ volatile uint32_t &value) {
-    return scheduler_scalar_memory_result(SchedPhaseKind::ScalarBypassLoad, [&value]() __aicore__ {
+    return scheduler_scalar_memory_result(SchedPhaseKind::ScalarCntNotifyLoad, [&value]() __aicore__ {
 #if defined(__CCE_AICORE__)
         return static_cast<uint32_t>(__builtin_cce_ld_dev(const_cast<__gm__ uint32_t *>(&value), 0));
 #else
@@ -180,24 +202,20 @@ static inline __aicore__ void scheduler_notify_done(__gm__ volatile uint32_t &va
     scheduler_notify_store(value, UINT32_C(1));
 }
 
-// The validated CntNotify command is a 32-bit write of one to SET + 8:
-// command=1 increments once. Other payloads are not an arithmetic delta.
-// Ordering of publication against later work remains the caller's responsibility.
-static inline __aicore__ void scheduler_notify_add(__gm__ volatile uint32_t &value, uint32_t credits) {
-    for (uint32_t credit = 0; credit < credits; ++credit) {
-        scheduler_scalar_memory_issue(SchedPhaseKind::ScalarBypassStore, 1, [&value]() __aicore__ {
+// One 32-bit command of 1 to SET + 8 increments the counter once.
+static inline __aicore__ void scheduler_notify_increment(__gm__ volatile uint32_t &value) {
+    scheduler_scalar_memory_issue(SchedPhaseKind::ScalarBypassStore, 1, [&value]() __aicore__ {
 #if defined(__CCE_AICORE__)
-            __builtin_cce_st_dev(UINT32_C(1), const_cast<__gm__ uint32_t *>(&value), 0);
+        __builtin_cce_st_dev(UINT32_C(1), const_cast<__gm__ uint32_t *>(&value), 0);
 #else
-            (void)__atomic_fetch_add(&value, UINT32_C(1), __ATOMIC_RELEASE);
+        (void)__atomic_fetch_add(&value, UINT32_C(1), __ATOMIC_RELEASE);
 #endif
-        });
-    }
+    });
 }
 
 static inline __aicore__ uint64_t
 scheduler_gm_query_u32_pair(__gm__ volatile uint32_t *values, int order = __ATOMIC_ACQUIRE) {
-    return scheduler_scalar_memory_result(SchedPhaseKind::ScalarBypassLoad, [values, order]() __aicore__ {
+    return scheduler_scalar_memory_result(SchedPhaseKind::ScalarGmLoad, [values, order]() __aicore__ {
 #if defined(__CCE_AICORE__)
         (void)order;
         __gm__ uint32_t *first = const_cast<__gm__ uint32_t *>(values);

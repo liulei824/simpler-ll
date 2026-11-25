@@ -93,7 +93,6 @@ enum class SchedPhaseKind : uint8_t {
     ScalarLaunchWait = 36,
     ScalarExitDrain = 37,
     ScalarCacheObserve = 39,
-    ScalarCachePublish = 40,
     ScalarAdvanceMixFloor = 42,
     ScalarFlushCompletions = 43,
     ScalarLoopControl = 44,
@@ -116,6 +115,8 @@ enum class SchedPhaseKind : uint8_t {
     ScalarDsbAll = 88,
     ScalarDsbDdr = 89,
     ScalarBypassLoad = 90,
+    ScalarGmLoad = 189,
+    ScalarCntNotifyLoad = 190,
     ScalarBypassStore = 91,
     ScalarTraceFinish = 92,
     ScalarTraceFinishClean = 93,
@@ -127,22 +128,16 @@ enum class SchedPhaseKind : uint8_t {
     ScalarFaninObserve = 101,
     ScalarFillOwnSlots = 103,
     ScalarClusterMixService = 105,
-    ScalarClusterMixDiscoverTask = 106,
     ScalarClusterMixDiscoverNext = 107,
-    ScalarClusterMixPending = 108,
     ScalarClusterMixObserve = 110,
     ScalarClusterMixEnter = 112,
     ScalarClusterMixRelease = 113,
     ScalarClusterMixDrain = 114,
     ScalarClusterMixAll = 117,
     ScalarPreparedReceive = 118,
-    ScalarPreparedAcquire = 119,
     ScalarPreparedReturn = 123,
-    ScalarPreparedObserve = 124,
     ScalarPreparedIndex = 125,
     ScalarPreparedValidate = 126,
-    ScalarGroupReserve = 127,
-    ScalarGroupArm = 130,
     ScalarGroupAcquire = 131,
     ScalarExecutionContinuation = 133,
     ScalarExecutionTokenFanin = 134,
@@ -173,6 +168,13 @@ enum class SchedPhaseKind : uint8_t {
     ScalarPublishIdle = 171,
     ScalarTraceBeforeExecution = 172,
     ScalarTraceBeforeCompletion = 173,
+    ScalarCanEnterExecution = 179,
+    ScalarTraceAppend = 180,
+    ScalarEndIteration = 181,
+    ScalarSelectOwnedExecution = 185,
+    ScalarRetireExecution = 186,
+    ScalarMixClaimForExecution = 187,
+    ScalarMixNotifyMembers = 188,
 };
 
 // This phase's name as a report spells it. Returns a string literal, so it is safe on
@@ -239,8 +241,6 @@ constexpr const char *sched_phase_kind_name(SchedPhaseKind kind) {
         return "scalar_exit_drain";
     case SchedPhaseKind::ScalarCacheObserve:
         return "scalar_cache_observe";
-    case SchedPhaseKind::ScalarCachePublish:
-        return "scalar_cache_publish";
     case SchedPhaseKind::ScalarAdvanceMixFloor:
         return "scalar_advance_mix_floor";
     case SchedPhaseKind::ScalarFlushCompletions:
@@ -285,6 +285,10 @@ constexpr const char *sched_phase_kind_name(SchedPhaseKind kind) {
         return "scalar_dsb_ddr";
     case SchedPhaseKind::ScalarBypassLoad:
         return "scalar_bypass_load";
+    case SchedPhaseKind::ScalarGmLoad:
+        return "scalar_gm_load";
+    case SchedPhaseKind::ScalarCntNotifyLoad:
+        return "scalar_cnt_notify_load";
     case SchedPhaseKind::ScalarBypassStore:
         return "scalar_bypass_store";
     case SchedPhaseKind::ScalarTraceFinish:
@@ -307,12 +311,8 @@ constexpr const char *sched_phase_kind_name(SchedPhaseKind kind) {
         return "scalar_fill_own_slots";
     case SchedPhaseKind::ScalarClusterMixService:
         return "scalar_cluster_mix_service";
-    case SchedPhaseKind::ScalarClusterMixDiscoverTask:
-        return "scalar_cluster_mix_discover_task";
     case SchedPhaseKind::ScalarClusterMixDiscoverNext:
         return "scalar_cluster_mix_discover_next";
-    case SchedPhaseKind::ScalarClusterMixPending:
-        return "scalar_cluster_mix_pending";
     case SchedPhaseKind::ScalarClusterMixObserve:
         return "scalar_cluster_mix_observe";
     case SchedPhaseKind::ScalarClusterMixEnter:
@@ -325,8 +325,6 @@ constexpr const char *sched_phase_kind_name(SchedPhaseKind kind) {
         return "scalar_cluster_mix_all";
     case SchedPhaseKind::ScalarPreparedReceive:
         return "scalar_prepared_receive";
-    case SchedPhaseKind::ScalarPreparedAcquire:
-        return "scalar_prepared_acquire";
     case SchedPhaseKind::ScalarPreparedClaim:
         return "scalar_prepared_claim";
     case SchedPhaseKind::ScalarCounterAccounting:
@@ -365,20 +363,28 @@ constexpr const char *sched_phase_kind_name(SchedPhaseKind kind) {
         return "scalar_publish_idle";
     case SchedPhaseKind::ScalarTraceBeforeExecution:
         return "scalar_trace_before_execution";
+    case SchedPhaseKind::ScalarCanEnterExecution:
+        return "scalar_can_enter_execution";
+    case SchedPhaseKind::ScalarTraceAppend:
+        return "scalar_trace_append";
+    case SchedPhaseKind::ScalarSelectOwnedExecution:
+        return "scalar_select_owned_execution";
+    case SchedPhaseKind::ScalarMixClaimForExecution:
+        return "scalar_mix_claim_for_execution";
+    case SchedPhaseKind::ScalarMixNotifyMembers:
+        return "scalar_mix_notify_members";
+    case SchedPhaseKind::ScalarRetireExecution:
+        return "scalar_retire_execution";
+    case SchedPhaseKind::ScalarEndIteration:
+        return "scalar_end_iteration";
     case SchedPhaseKind::ScalarTraceBeforeCompletion:
         return "scalar_trace_before_completion";
     case SchedPhaseKind::ScalarPreparedReturn:
         return "scalar_prepared_return";
-    case SchedPhaseKind::ScalarPreparedObserve:
-        return "scalar_prepared_observe";
     case SchedPhaseKind::ScalarPreparedIndex:
         return "scalar_prepared_index";
     case SchedPhaseKind::ScalarPreparedValidate:
         return "scalar_prepared_validate";
-    case SchedPhaseKind::ScalarGroupReserve:
-        return "scalar_group_reserve";
-    case SchedPhaseKind::ScalarGroupArm:
-        return "scalar_group_arm";
     case SchedPhaseKind::ScalarGroupAcquire:
         return "scalar_group_acquire";
     case SchedPhaseKind::ScalarExecutionContinuation:

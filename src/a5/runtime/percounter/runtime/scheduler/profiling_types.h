@@ -29,7 +29,7 @@ enum class ProfilePhase : uint8_t {
     SharedService,
     Entry,
     Idle,
-    Aggregate,
+    ReleasePublication,
     AsyncPoll,
     LaneSetup,
     AsyncSeal,
@@ -49,7 +49,21 @@ enum class ProfilePhase : uint8_t {
     TraceFinishBarrier,
     BypassStoreIssue,
     DsbDdr,
+    ResolveRow,
+    RangeEnter,
+    RangeExit,
+    MixRendezvous,
+    StartRendezvous,
+    OutputFence,
+    CntNotifyRead,
+    CntNotifyAddIssue,
+    CntNotifyDeferIssue,
 };
+
+constexpr bool percounter_profile_is_notify(ProfilePhase phase) {
+    return phase == ProfilePhase::CntNotifyRead || phase == ProfilePhase::CntNotifyAddIssue ||
+           phase == ProfilePhase::CntNotifyDeferIssue;
+}
 
 constexpr const char *profile_phase_name(ProfilePhase kind) {
     switch (kind) {
@@ -81,8 +95,8 @@ constexpr const char *profile_phase_name(ProfilePhase kind) {
         return "scalar_percounter_entry";
     case ProfilePhase::Idle:
         return "scalar_percounter_idle";
-    case ProfilePhase::Aggregate:
-        return "scalar_percounter_complete_mix";
+    case ProfilePhase::ReleasePublication:
+        return "scalar_percounter_release_mix_publication";
     case ProfilePhase::AsyncPoll:
         return "scalar_percounter_async_tick";
     case ProfilePhase::LaneSetup:
@@ -121,6 +135,24 @@ constexpr const char *profile_phase_name(ProfilePhase kind) {
         return "scalar_bypass_store_issue";
     case ProfilePhase::DsbDdr:
         return "scalar_dsb_ddr";
+    case ProfilePhase::ResolveRow:
+        return "scalar_calendar_resolve_row";
+    case ProfilePhase::RangeEnter:
+        return "scalar_calendar_range_enter";
+    case ProfilePhase::RangeExit:
+        return "scalar_calendar_range_exit";
+    case ProfilePhase::MixRendezvous:
+        return "scalar_calendar_mix_rendezvous";
+    case ProfilePhase::StartRendezvous:
+        return "scalar_calendar_start_rendezvous";
+    case ProfilePhase::OutputFence:
+        return "scalar_calendar_output_fence";
+    case ProfilePhase::CntNotifyRead:
+        return "scalar_cntnotify_read";
+    case ProfilePhase::CntNotifyAddIssue:
+        return "scalar_cntnotify_add_issue";
+    case ProfilePhase::CntNotifyDeferIssue:
+        return "scalar_cntnotify_defer_issue";
     }
     return "unknown";
 }
@@ -135,12 +167,20 @@ struct PercounterTaskTiming {
 };
 
 enum class PercounterTaskEventKind : uint32_t {
-    Claim,
+    RowBegin,
+    InputsReady,
+    MixReleaseObserved,
     Ready,
+    KernelEnd,
     CompletionIssue,
+    LocalRetired,
     DeferRegistered,
     DeferredCompletionIssue,
-    KernelEnd,
+    DeferPollBegin,
+    DeferSignalReady,
+    RangeEnterBegin,
+    GraphReadyObserved,
+    RangeEntered,
 };
 
 struct PercounterTaskEvent {
@@ -148,6 +188,7 @@ struct PercounterTaskEvent {
     uint64_t entry;
     uint64_t detail;  // Completion contribution or deferred group reference.
     PercounterTaskEventKind kind;
+    uint32_t reserved;
 };
 
 inline constexpr uint32_t PERCOUNTER_SCALAR_WORD_CAPACITY =

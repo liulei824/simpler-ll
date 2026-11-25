@@ -787,7 +787,7 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
     const int32_t rc = platform_retire_aicore_group(targets, count, deadline, released);
     for (size_t i = 0; i < count; ++i) {
         if (!released[i]) continue;
-        Handshake *report = &runtime->dev.workers[claimed_ids[i]];
+        Handshake *report = &runtime->get_workers()[claimed_ids[i]];
         aicore_invalidate_retired_report(report);
         cache_flush_range(report, sizeof(*report));
         __atomic_fetch_or(&retirement_state_[claimed_ids[i]], RETIREMENT_RELEASED, __ATOMIC_RELEASE);
@@ -969,7 +969,7 @@ void SchedulerContext::drain_cancelled_run(uint64_t deadline, KernelErrorCleanup
 // landed, so the shared aic_count_/aiv_count_ are written by one thread only.
 // =============================================================================
 void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads) {
-    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->dev.workers);
+    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
     // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
     // native program launch, so only a report stamped with it is this run's;
     // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
@@ -1107,7 +1107,7 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
 // ci % active_threads. Same protocol as handshake_partition, but over the owned
 // set instead of a contiguous slice.
 void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, int32_t active_threads) {
-    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->dev.workers);
+    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
     // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
     // native program launch, so only a report stamped with it is this run's;
     // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
@@ -1638,12 +1638,9 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
 }
 
 void SchedulerContext::deinit() {
-    // Reset all per-core execution state
-    for (int32_t i = 0; i < RUNTIME_MAX_WORKER; i++) {
-        core_exec_states_[i] = {};
-        core_exec_states_[i].running_reg_task_id = AICPU_TASK_INVALID;
-        core_exec_states_[i].pending_reg_task_id = AICPU_TASK_INVALID;
-    }
+    // Per-core state is initialized by pre_handshake_init before any next-run
+    // consumer is released. All scheduler participants have retired before
+    // this cleanup; no per-core state is consumed until that initialization.
 
     // No per-core memset of payload_per_core_ / deferred_slab_per_core_ here
     // (~300 KB across all cores). They are re-initialized before they can be read:
@@ -1654,9 +1651,9 @@ void SchedulerContext::deinit() {
     // error_code = NONE) are all cleared once per run in init() — the slab is
     // thereafter re-cleared only by the completion path after a deferred task.
     // The consumer side cannot reach a stale slot either: the
-    // drain only services a core's running_reg_task_id, and the loop above
-    // already reset every core_exec_states_[].running/pending_reg_task_id to
-    // AICPU_TASK_INVALID — so no FIN for an undispatched slot is processed, and
+    // drain only services initialized cores: pre_handshake_init clears all
+    // states and handshake publishes INVALID running/pending IDs before dispatch.
+    // Thus no FIN for an undispatched slot is processed, and
     // the count-gated consumer never reads entries[] past the fresh count.
 
     // Reset sync-start drain coordination — a previous run that aborted mid-drain

@@ -68,12 +68,12 @@ public:
     void *base() { return store.scheduler_state->base(); }
     SchedulerRunControl *run() { return store.run_control; }
     SchedulerTaskControl *ctrl(uint32_t ref) { return scheduler_task_control_at(base(), locals[0], ref); }
-    const SchedulerTaskCatalogOrder &order(int64_t ref) { return scheduler_order_for(base(), locals[0], ref); }
+    const SchedulerTaskCatalogOrder &order(int64_t ref) { return scheduler_order_for(locals[0], ref); }
 
     bool next(uint32_t worker, uint32_t *selected) {
         bool failed = false;
         for (uint32_t n = 0; n <= 2 * graph.graph().task_count + SCHEDULER_EXECUTION_TOKEN_COUNT; ++n) {
-            scheduler_fill_own_slots(graph.graph(), base(), locals[worker], run(), 0, &failed, selected);
+            scheduler_find_local_execution(graph.graph(), base(), locals[worker], run(), 0, &failed, selected);
             if (failed || *selected != UINT32_MAX) break;
         }
         return !failed;
@@ -81,9 +81,9 @@ public:
     bool finish(uint32_t worker, uint32_t selected) {
         bool allow = false;
         auto *local = locals[worker];
-        return scheduler_can_enter_execution(graph.graph(), base(), local, run(), selected, &allow) && allow &&
+        return hbg_test_check_ready_order(graph.graph(), base(), local, run(), selected, &allow) && allow &&
                hbg_test_begin_execution(local, selected) &&
-               scheduler_complete_own_slot(graph.graph(), base(), local, run(), selected, 0);
+               scheduler_complete_lane_execution(graph.graph(), base(), local, run(), selected, 0);
     }
     static SchedulerSpmdRequirements requirements(std::initializer_list<Task> tasks) {
         SchedulerSpmdRequirements req{6, 2};
@@ -99,6 +99,20 @@ public:
     std::array<SchedulerLocalState *, 6> locals{};
     std::array<SchedulerClusterSignal, 2> signals{};
 };
+
+TEST(HbgResourceOrder, EmptyCatalogStillReportsAnOutOfRangeCursor) {
+    Ranked f({{LaneMask::aiv0(), 1, false}});
+    auto *cube = f.locals[0];
+    uint32_t selected;
+    ASSERT_TRUE(f.next(0, &selected));
+    ASSERT_EQ(selected, UINT32_MAX);
+    cube->issue_cursor = 1;
+    EXPECT_FALSE(f.next(0, &selected));
+    EXPECT_EQ(
+        scheduler_read_worker_error(f.run(), cube->worker_id()),
+        static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS)
+    );
+}
 
 TEST(HbgResourceOrder, PureSyncMemberCanReturnBeforeAnotherCoreClaimsAndNeverTakesItsPeerBlock) {
     Ranked f({{LaneMask::aic(), 2, true}, {LaneMask::aic(), 1, false}});
@@ -125,7 +139,24 @@ TEST(HbgResourceOrder, PureSyncMemberCanReturnBeforeAnotherCoreClaimsAndNeverTak
     ASSERT_LT(first, SCHEDULER_EXECUTION_TOKEN_COUNT);
     EXPECT_EQ(f.locals[0]->execution_at(first).task_ref, 1);
     EXPECT_TRUE(f.finish(0, first));
-    EXPECT_EQ(scheduler_test::resolved_count(f.run()), 2u);
+    EXPECT_EQ(f.store.completed_gm_records(), 2u);
+}
+
+TEST(HbgResourceOrder, SectorReportersPublishOneCanonicalSeal) {
+    Ranked f({{LaneMask::aic(), 2, true}});
+    uint32_t word = 1;
+    auto *control = f.ctrl(0);
+    control->supply_address = reinterpret_cast<uint64_t>(&word);
+    control->supply_mask = 6;
+    uint32_t slot = UINT32_MAX;
+    ASSERT_TRUE(f.next(0, &slot));
+    ASSERT_LT(slot, SCHEDULER_EXECUTION_TOKEN_COUNT);
+    EXPECT_EQ(word, 3U);
+    ASSERT_TRUE(f.next(3, &slot));
+    ASSERT_LT(slot, SCHEDULER_EXECUTION_TOKEN_COUNT);
+    EXPECT_EQ(word, 7U);
+    EXPECT_EQ(control->next_block, 2U);
+    EXPECT_EQ(control->claim_seal, 2U);
 }
 
 TEST(HbgResourceOrder, OrdinaryBlockOwnerCanRefillAfterItsOwnReturn) {
@@ -139,7 +170,7 @@ TEST(HbgResourceOrder, OrdinaryBlockOwnerCanRefillAfterItsOwnReturn) {
         ASSERT_TRUE(f.finish(0, selected));
     }
     EXPECT_EQ(seen, (std::set<uint32_t>{0, 1, 2}));
-    EXPECT_EQ(scheduler_test::resolved_count(f.run()), 1u);
+    EXPECT_EQ(f.store.completed_gm_records(), 1u);
 }
 
 TEST(HbgResourceOrder, PureCohortWaitsForBothPublicationFloorAndItsOwnEarlierLaneObligation) {
@@ -151,20 +182,20 @@ TEST(HbgResourceOrder, PureCohortWaitsForBothPublicationFloorAndItsOwnEarlierLan
     ASSERT_EQ(required, 1u);
     bool ready = true;
     const auto allowed = [&] {
-        return scheduler_self_order_ready(f.graph.graph(), f.base(), lane, f.run(), self.rank, required, true, &ready);
+        return scheduler_self_order_ready(f.graph.graph(), lane, f.run(), self.rank, required, &ready);
     };
     ASSERT_TRUE(allowed());
     EXPECT_FALSE(ready);
-    scheduler_cluster_store_field(&signal.rank, f.order(0).rank);
-    scheduler_cluster_store_field(&signal.active_mask, UINT32_C(7));
-    scheduler_cluster_store_release(&signal.armed_generation, UINT32_C(3));
+    scheduler_cluster_store_field(&signal.groups[0].rank, f.order(0).rank);
+    scheduler_cluster_store_field(&signal.groups[0].active_mask, UINT32_C(7));
+    scheduler_cluster_store_release(&signal.groups[0].armed_generation, UINT32_C(3));
     scheduler_cluster_store_release(&signal.mix_floor, required);
     ASSERT_TRUE(allowed());
     EXPECT_FALSE(ready);
-    scheduler_cluster_store_release(&signal.finished[2], UINT32_C(1));
+    scheduler_cluster_store_release(&signal.groups[0].finished[2], UINT32_C(1));
     ASSERT_TRUE(allowed());
     EXPECT_FALSE(ready);
-    scheduler_cluster_store_release(&signal.finished[2], UINT32_C(3));
+    scheduler_cluster_store_release(&signal.groups[0].finished[2], UINT32_C(3));
     ASSERT_TRUE(allowed());
     EXPECT_TRUE(ready);
 }
@@ -188,8 +219,12 @@ TEST(HbgResourceOrder, EarlierSelfClaimRemainsAnObligationWhenItsDirectoryAdvanc
     const auto &later = f.order(1);
     ASSERT_GT(later.required_floor[2], 0u);
     bool ready = true;
+    SchedulerClusterMixLocalState group{};
+    group.task_ref = 1;
+    group.rank = later.rank;
+    group.required_floor = later.required_floor[lane->config.self_lane];
     const auto check = [&] {
-        return scheduler_mix_lane_order_ready(f.graph.graph(), f.base(), lane, f.run(), 1, &ready);
+        return scheduler_mix_lane_order_ready(f.graph.graph(), lane, f.run(), group, &ready);
     };
     ASSERT_TRUE(check());
     EXPECT_FALSE(ready);
@@ -209,23 +244,6 @@ TEST(HbgResourceOrder, EarlierSelfClaimRemainsAnObligationWhenItsDirectoryAdvanc
     ASSERT_TRUE(f.finish(2, first));
     ASSERT_TRUE(check());
     EXPECT_TRUE(ready);
-}
-
-TEST(HbgResourceOrder, AClosedSupplyCannotAdvancePastTheProxysUnpublishedGroup) {
-    Ranked f({{LaneMask::all(), 1, false}, {LaneMask::aiv0(), 2, true}});
-    auto *proxy = f.locals[1];
-    ASSERT_TRUE(proxy->is_mix_coordinator());
-    ASSERT_EQ(proxy->next_mix_ref, 0u);
-    scheduler_gm_store(f.ctrl(0)->claim_seal, UINT64_C(1));
-    proxy->cluster_pending.task_ref = 0;
-    bool progress = false;
-    ASSERT_TRUE(scheduler_advance_mix_floor(f.graph.graph(), f.base(), proxy, f.run(), &progress));
-    EXPECT_EQ(scheduler_cluster_load_acquire(&f.signals[0].mix_floor), 0u);
-    EXPECT_FALSE(progress);
-    proxy->cluster_pending.task_ref = SCHEDULER_TASK_REF_INVALID;
-    ASSERT_TRUE(scheduler_advance_mix_floor(f.graph.graph(), f.base(), proxy, f.run(), &progress));
-    EXPECT_TRUE(progress);
-    EXPECT_EQ(scheduler_cluster_load_acquire(&f.signals[0].mix_floor), 2u);
 }
 
 }  // namespace

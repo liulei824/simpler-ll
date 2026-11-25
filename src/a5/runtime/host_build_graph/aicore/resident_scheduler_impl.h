@@ -101,7 +101,7 @@ __aicore__ __attribute__((always_inline)) void stage_task_pmu(
         scheduler_state_base, local, task_ref, static_cast<SubtaskSlot>(subtask), block_idx
     )];
     pmu_aicore_read_counters(pmu_reg_base, cell->counters, &cell->total_cycles);
-    cell->worker_id = static_cast<uint32_t>(local->config.worker_ids[local->config.self_lane]);
+    cell->worker_id = static_cast<uint32_t>(local->worker_id());
     scheduler_store_barrier();
     cell->published = static_cast<uint32_t>(task_ref) + 1U;
     scheduler_publish_cache_line(cell);
@@ -167,10 +167,8 @@ struct ArgsDumpOutputPublisher {
 
 __aicore__ __attribute__((noinline)) bool args_dump_boundary(
     const SchedulerGraphAccess &graph, SchedulerLocalState *local, __gm__ SchedulerRunControl *run_control,
-    int64_t task_ref, ArgsDumpStage stage, __gm__ GlobalContext &global
+    int64_t task_ref, ArgsDumpStage stage, __gm__ GlobalContext &global, uint64_t address
 ) {
-    const uint64_t address = local->config.shared_context->args_dump_address;
-    if (address == 0) return true;
     auto *image = reinterpret_cast<__gm__ SchedulerArgsDumpHeader *>(address);
     scheduler_observe_cache_line(image);
     scheduler_observe_cache_line(reinterpret_cast<__gm__ uint8_t *>(image) + 64);
@@ -269,10 +267,9 @@ __aicore__ __attribute__((always_inline)) void local_backoff(uint32_t iterations
 
 __aicore__ __attribute__((always_inline)) void
 publish_worker_stats(__gm__ SchedulerWorkerContext *context, const SchedulerWorkerStats &stats) {
-    context->bootstrap_task_count = stats.bootstrap_task_count;
-    context->bootstrap_start_cycles = stats.bootstrap_start_cycles;
-    context->target_bootstrap_end_cycles = stats.target_bootstrap_end_cycles;
-    scheduler_publish_cache_line(&context->bootstrap_task_count);
+    scheduler_store_signal(context->bootstrap_task_count, stats.bootstrap_task_count);
+    scheduler_store_signal(context->bootstrap_start_cycles, stats.bootstrap_start_cycles);
+    scheduler_store_signal(context->target_bootstrap_end_cycles, stats.target_bootstrap_end_cycles);
 }
 
 // Keep the pre-kernel timestamps out of the indirect kernel call's live set.
@@ -290,13 +287,15 @@ stage_task_trace_before_completion(SchedulerExecutorTaskTrace *trace, uint64_t k
     trace->kernel_end_cycles = kernel_end;
 }
 
-template <bool WithNativeGraph, bool WithProfiling>
+template <bool WithNativeGraph, bool WithProfiling, bool ScheduleTiming = false>
 __aicore__ bool bootstrap_ready_graph(
     const SchedulerGraphView &published_graph, __gm__ void *scheduler_state_base, SchedulerLocalState *scheduler,
     __gm__ SchedulerRunControl *run_control, uint64_t worker_count, SchedulerWorkerStats *stats,
     uint64_t observed_profiling_level
 ) {
-    const uint64_t profiling_level = WithProfiling ? observed_profiling_level : 0;
+    const uint64_t profiling_level = ScheduleTiming ? SCHEDULER_PROFILING_SCHEDULE_TIMING_LEVEL :
+                                     WithProfiling  ? observed_profiling_level :
+                                                      0;
     constexpr bool record_protocol = WithProfiling && kSchedulerScalarInstrumentation;
     // The caller has validated the published format and node count.
     const SchedulerGraphAccess graph =
@@ -320,10 +319,20 @@ __aicore__ bool bootstrap_ready_graph(
         scheduler_state_at<SchedulerBootstrapCluster>(scheduler_state_base, summary->bootstrap_clusters_offset)[cluster]
             .state;
     if (scheduler->cluster_signal != nullptr) {
+        auto *init = reinterpret_cast<__gm__ volatile uint32_t *>(run_control->bootstrap_init_address);
+        if (init != nullptr && cluster >= 32) {
+            scheduler_record_error(
+                run_control, SCHEDULER_TASK_REF_INVALID, SchedulerGraphResult::INVALID_ARGUMENTS, &graph, scheduler,
+                SchedulerErrorSite::BOOTSTRAP_CLUSTER_INVALID_STATE
+            );
+            return false;
+        }
         if (scheduler->is_mix_coordinator()) {
             scheduler_cluster_signal_clear(scheduler->cluster_signal, scheduler->config.prepared->run_epoch);
             scheduler_cluster_barrier();
-            if (scheduler_gm_fetch_add(cluster_state, SCHEDULER_BOOTSTRAP_CLUSTER_INIT) != 0) {
+            if (init != nullptr) {
+                scheduler_notify_set_bits(*init, UINT32_C(1) << cluster);
+            } else if (scheduler_gm_fetch_add(cluster_state, SCHEDULER_BOOTSTRAP_CLUSTER_INIT) != 0) {
                 scheduler_record_error(
                     run_control, SCHEDULER_TASK_REF_INVALID, SchedulerGraphResult::INVALID_ARGUMENTS, &graph, scheduler,
                     SchedulerErrorSite::BOOTSTRAP_CLUSTER_INVALID_STATE
@@ -337,8 +346,9 @@ __aicore__ bool bootstrap_ready_graph(
                 if (scheduler_read_worker_error(run_control, scheduler->worker_id()) != 0 ||
                     static_cast<uint32_t>(read_reg(RegId::DATA_MAIN_BASE)) == AICORE_EXIT_SIGNAL)
                     return false;
-                const uint64_t hint = scheduler_gm_query(cluster_state);
-                if (hint != 0) {
+                if (init != nullptr) {
+                    if ((scheduler_notify_query(*init) & (UINT32_C(1) << cluster)) != 0) break;
+                } else if (scheduler_gm_query(cluster_state) != 0) {
                     const uint64_t confirmed = scheduler_gm_fetch_add(cluster_state, UINT64_C(0));
                     if (confirmed > SCHEDULER_BOOTSTRAP_CLUSTER_DONE ||
                         (confirmed != 0 && (confirmed & SCHEDULER_BOOTSTRAP_CLUSTER_INIT) == 0)) {
@@ -370,12 +380,12 @@ __aicore__ bool bootstrap_ready_graph(
     bool fill_failed = false;
     if (graph.native_header_offset != 0) {
         bool progress = false;
-        if (!scheduler_service_controls(
+        if (!scheduler_progress_graph_controls(
                 graph, scheduler_state_base, scheduler, run_control, profiling_level, &progress
             ))
             return false;
     }
-    (void)scheduler_fill_own_slots<record_protocol>(
+    (void)scheduler_find_local_execution<record_protocol>(
         graph, scheduler_state_base, scheduler, run_control, profiling_level, &fill_failed
     );
     if (fill_failed) return false;
@@ -430,6 +440,17 @@ __aicore__ bool bootstrap_ready_graph(
     }
     scheduler_cache_barrier();
     if (scheduler_read_worker_error(run_control, scheduler->worker_id()) != 0) return false;
+    if (const uint64_t address = run_control->bootstrap_arrival_address) {
+        if (cluster >= 32) {
+            scheduler_record_error(
+                run_control, SCHEDULER_TASK_REF_INVALID, SchedulerGraphResult::INVALID_ARGUMENTS, &graph, scheduler,
+                SchedulerErrorSite::BOOTSTRAP_CLUSTER_INVALID_STATE
+            );
+            return false;
+        }
+        scheduler_notify_set_bits(*reinterpret_cast<__gm__ volatile uint32_t *>(address), UINT32_C(1) << cluster);
+        return true;
+    }
     const uint64_t previous = scheduler_gm_fetch_add(
         run_control->bootstrap_arrived_count, static_cast<uint64_t>(PLATFORM_CORES_PER_BLOCKDIM)
     );
@@ -446,14 +467,16 @@ __aicore__ bool bootstrap_ready_graph(
 }
 
 // The local state owns the immutable configuration; all arguments are register-passed.
-template <bool WithNativeGraph, bool WithProfiling>
+template <bool WithNativeGraph, bool WithProfiling, bool ScheduleTiming = false>
 __aicore__ bool run_ready_dispatch_loop(
     const SchedulerGraphView &published_graph, __gm__ void *scheduler_state_base,
     SchedulerLocalState *__restrict__ context, __gm__ SchedulerRunControl *run_control,
     SchedulerWorkerStats *__restrict__ stats, uint64_t observed_profiling_level
 ) {
     KernelWorkWindowCapture work_capture(&stats->work_window);
-    const uint64_t profiling_level = WithProfiling ? observed_profiling_level : 0;
+    const uint64_t profiling_level = ScheduleTiming ? SCHEDULER_PROFILING_SCHEDULE_TIMING_LEVEL :
+                                     WithProfiling  ? observed_profiling_level :
+                                                      0;
     constexpr bool record_protocol = WithProfiling && kSchedulerScalarInstrumentation;
     // The caller has validated the published format and node count.
     const SchedulerGraphAccess graph =
@@ -466,49 +489,41 @@ __aicore__ bool run_ready_dispatch_loop(
     // Non-zero only when this run enabled PMU and this core has a PMU window;
     // it is the whole gate, so a run with PMU off issues no counter access and
     // stages no cell.
-    const uint64_t pmu_reg_base =
-        SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_PMU) ? get_aicore_pmu_reg_base() : 0;
+    const bool pmu_enabled = SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_PMU);
+    const uint64_t pmu_reg_base = __builtin_expect(pmu_enabled, false) ? get_aicore_pmu_reg_base() : 0;
+    const uint64_t dump_address = context->config.shared_context->args_dump_address;
     const bool task_timing_enabled = scheduler_task_timing_enabled(profiling_level);
+    const auto *prepared = context->config.prepared;
+    auto *const calls = prepared != nullptr ? scheduler_prepared_call_at(scheduler_state_base, prepared, 0) : nullptr;
+    auto *bindings = prepared != nullptr ? scheduler_execution_binding_at(scheduler_state_base, prepared, 0) : nullptr;
     const bool phase_timing_enabled =
         kSchedulerScalarInstrumentation && scheduler_phase_timing_enabled(profiling_level);
     const uint64_t worker_count = context->config.runtime_worker_count;
     if (worker_count == 0) return false;
     if (cluster_lane >= PLATFORM_CORES_PER_BLOCKDIM) return false;
+    const auto worker_id = static_cast<uint32_t>(context->worker_id());
+    const uint64_t claimed_by_worker = scheduler_prepared_state(SchedulerPreparedPhase::CLAIMED, worker_id);
     uint32_t scheduler_error_poll_count = 0;
     uint32_t execution_service_rounds = 0;
     if (phase_timing_enabled) context->profiling->loop_iter = UINT32_MAX;
     uint64_t idle_start_cycles = 0;
     bool idle_active = false;
-    bool async_serviced = false;
-    bool controls_serviced = false;
-    auto service_async = [&](bool &progress) __aicore__ {
-        if (context->async == nullptr || async_serviced) return true;
-        async_serviced = true;
-        if (!scheduler_async_service_due(*context->async)) return true;
-        SchedulerScalarScope scalar_async(context, SchedPhaseKind::ScalarAsyncService);
-        bool advanced = false;
-        const bool ok =
-            scheduler_service_async_slice(graph, scheduler_state_base, context, run_control, profiling_level, advanced);
-        progress = progress || advanced;
-        return ok;
-    };
+    const auto &catalog =
+        *scheduler_state_at<SchedulerTaskCatalogHeader>(scheduler_state_base, context->config.task_catalog_offset);
+    const bool has_graph_controls = catalog.control_count != 0;
     auto service_controls = [&](bool &progress) __aicore__ {
-        if (controls_serviced) return true;
-        controls_serviced = true;
         SchedulerScalarScope scalar_control(context, SchedPhaseKind::ScalarGraphControl);
         bool advanced = false;
-        if (!scheduler_service_controls(graph, scheduler_state_base, context, run_control, profiling_level, &advanced))
+        if (!scheduler_progress_graph_controls(
+                graph, scheduler_state_base, context, run_control, profiling_level, &advanced
+            ))
             return false;
         scalar_control.close();
         progress = progress || advanced;
-        bool counter_advanced = false;
-        if (!scheduler_service_counter_accounting(graph, scheduler_state_base, context, run_control, &counter_advanced))
-            return false;
-        progress = progress || counter_advanced;
         return true;
     };
     enum class Boundary { Proceed, Exit, Error };
-    auto check_boundary = [&]() __aicore__ {
+    auto check_exit_or_error = [&]() __aicore__ {
         SchedulerScalarScope scalar_loop(context, SchedPhaseKind::ScalarLoopControl);
         if (static_cast<uint32_t>(read_reg(RegId::DATA_MAIN_BASE)) == AICORE_EXIT_SIGNAL) {
             if (phase_timing_enabled) {
@@ -523,33 +538,36 @@ __aicore__ bool run_ready_dispatch_loop(
         }
         if (++scheduler_error_poll_count == kSchedulerErrorPollInterval) {
             scheduler_error_poll_count = 0;
-            if (scheduler_read_worker_error(run_control, context->worker_id()) != 0) return Boundary::Error;
+            if (scheduler_read_worker_error(run_control, worker_id) != 0) return Boundary::Error;
         }
 
         return Boundary::Proceed;
     };
-    Boundary boundary = check_boundary();
+    uint32_t selected = UINT32_MAX;
+    Boundary boundary = check_exit_or_error();
     while (boundary == Boundary::Proceed) {
-        async_serviced = false;
-        controls_serviced = false;
         if (phase_timing_enabled) ++context->profiling->loop_iter;
         const uint64_t idle_candidate_start = phase_timing_enabled ? scheduler_cycles() : 0;
         SchedulerScalarIteration scalar_iteration(phase_timing_enabled ? &context->profiling->scalar : nullptr);
 
         bool scheduler_progress = false;
-        uint32_t selected = UINT32_MAX;
-        const bool service_due = ++execution_service_rounds >= 4;
+        if (!scheduler_service_async_slice(graph, scheduler_state_base, context, run_control, scheduler_progress))
+            return false;
+        const bool service_due = has_graph_controls && ++execution_service_rounds >= 4;
         if (service_due) {
             execution_service_rounds = 0;
-            if (!service_async(scheduler_progress) || !service_controls(scheduler_progress)) return false;
+            if (!service_controls(scheduler_progress)) return false;
         }
-        bool failed = false;
-        const bool advanced = scheduler_fill_own_slots<record_protocol>(
-            graph, scheduler_state_base, context, run_control, profiling_level, &failed, &selected
-        );
-        if (failed) return false;
-        scheduler_progress = scheduler_progress || advanced;
-        if (selected == UINT32_MAX && !service_controls(scheduler_progress)) return false;
+        if (selected == UINT32_MAX) {
+            bool failed = false;
+            const bool advanced = scheduler_find_local_execution<record_protocol>(
+                graph, scheduler_state_base, context, run_control, profiling_level, &failed, &selected
+            );
+            if (failed) return false;
+            scheduler_progress = scheduler_progress || advanced;
+        }
+        if (has_graph_controls && !service_due && selected == UINT32_MAX && !service_controls(scheduler_progress))
+            return false;
         if (phase_timing_enabled && scheduler_progress && idle_active) {
             stats->deferred_idle_start = idle_start_cycles;
             stats->deferred_idle_end = idle_candidate_start;
@@ -557,53 +575,33 @@ __aicore__ bool run_ready_dispatch_loop(
         }
 
         if (selected != UINT32_MAX) {
-            auto &candidate = context->execution_at(selected);
-            if (candidate.state != SchedulerDispatchSlotState::READY ||
-                scheduler_prepared_phase(candidate.prepared.claimed_state) != SchedulerPreparedPhase::CLAIMED ||
-                scheduler_prepared_execute_owner(candidate.prepared.claimed_state) != context->worker_id()) {
+            const uint32_t slot_index = selected;
+            selected = UINT32_MAX;
+            auto *local_slot = &context->execution_at(slot_index);
+            if (local_slot->state != SchedulerDispatchSlotState::READY ||
+                (local_slot->prepared.claimed_state & SCHEDULER_PREPARED_PHASE_OWNER_MASK) != claimed_by_worker) {
                 scheduler_record_error(
-                    run_control, candidate.task_ref, SchedulerGraphResult::INVALID_ARGUMENTS, &graph, context,
+                    run_control, local_slot->task_ref, SchedulerGraphResult::INVALID_ARGUMENTS, &graph, context,
                     SchedulerErrorSite::EXECUTOR_PREFERRED_SLOT_INVALID
                 );
                 return false;
             }
-            if (context->async != nullptr && context->async->business_returns >= 4 &&
-                !service_async(scheduler_progress))
-                return false;
-            bool permit = false;
-            if (!scheduler_can_enter_execution<record_protocol>(
-                    graph, scheduler_state_base, context, run_control, selected, &permit
+            if (!scheduler_validate_selected_entry<record_protocol>(
+                    graph, scheduler_state_base, context, run_control, slot_index
                 ))
                 return false;
-            if (!permit) {
-                // Keep the owner in place and serve the obligation blocking entry.
-                selected = UINT32_MAX;
-                if (!service_async(scheduler_progress) || !service_controls(scheduler_progress)) return false;
-                if (!scheduler_service_groups(
-                        graph, scheduler_state_base, context, run_control, profiling_level, &scheduler_progress
-                    ))
-                    return false;
-            }
-        }
-        if (selected != UINT32_MAX) {
             scalar_iteration.progress = true;
-            const uint32_t slot_index = selected;
-            auto *local_slot = &context->execution_at(slot_index);
             local_slot->state = SchedulerDispatchSlotState::EXECUTING;
             const int32_t timing_slot = context->timing_slot(slot_index);
-            auto *call = scheduler_prepared_call_at(
-                scheduler_state_base, context->config.prepared, local_slot->prepared.execution_index
-            );
-            auto *binding = scheduler_execution_binding_at(
-                scheduler_state_base, context->config.prepared, local_slot->prepared.execution_index
-            );
-            const uint64_t function_address =
-                local_slot->predicate == SchedulerPredicateState::FAIL ? 0 : call->function_bin_addr;
+            auto *call = &calls[local_slot->prepared.execution_index];
+            auto *binding = &bindings[local_slot->prepared.execution_index];
+            const uint64_t function_address = local_slot->skip_kernel ? 0 : local_slot->prepared.function_address;
             const bool commit_scheduler_trace = task_timing_enabled;
             const bool commit_task_timing =
                 WithProfiling && timing_slot >= 0 && timing_slot < SCHEDULER_TASK_TIMING_SLOT_COUNT;
             const bool commit_executor_trace = commit_scheduler_trace || commit_task_timing;
-            uint64_t ready_observe = commit_executor_trace || phase_timing_enabled ? get_sys_cnt_aicore() : 0;
+            uint64_t ready_observe =
+                __builtin_expect(commit_executor_trace || phase_timing_enabled, false) ? get_sys_cnt_aicore() : 0;
             const int64_t task_ref = local_slot->task_ref;
             SchedulerScalarScope scalar_prepare(context, SchedPhaseKind::ScalarPrepare, task_ref, ready_observe);
             if (phase_timing_enabled && idle_active) {
@@ -612,22 +610,27 @@ __aicore__ bool run_ready_dispatch_loop(
                 idle_active = false;
             }
             SchedulerExecutorTaskTrace execution_trace{};
-            if (commit_scheduler_trace || commit_task_timing) {
+            if constexpr (ScheduleTiming) {
+                context->profiling->executor_trace.ready_observe_cycles = ready_observe;
+            } else if (__builtin_expect(commit_executor_trace, false)) {
                 stage_task_trace_before_execution(&execution_trace, ready_observe);
             }
-            if (commit_scheduler_trace)
+            if (__builtin_expect(commit_scheduler_trace, false))
                 scheduler_capture_execution_identity(
                     scheduler_state_base, context, slot_index, function_address, binding->local_context
                 );
             // Async-protected business inputs require observation on the actual
             // consumer after dependencies settle, independently of the call package.
-            if (function_address != 0 && local_slot->may_observe_async_inputs && context->async != nullptr &&
-                scheduler_async_work_activated(context->async)) {
-                SchedulerScalarScope scalar_cache(context, SchedPhaseKind::ScalarCacheObserve, task_ref);
-                scheduler_observe_data_cache(binding);
+            if (function_address != 0 && local_slot->may_observe_async_inputs && context->async != nullptr) {
+                const uint8_t count = call->input_cache_spans;
+                if (count != SCHEDULER_INPUT_CACHE_SKIP && scheduler_async_work_activated(context->async)) {
+                    SchedulerScalarScope scalar_cache(context, SchedPhaseKind::ScalarCacheObserve, task_ref);
+                    scheduler_observe_input_cache(call, count);
+                }
             }
             uint32_t execution_group_index = pto2::resident::ASYNC_INVALID_INDEX;
-            if (binding->global_context.async_group_index != pto2::resident::ASYNC_INVALID_INDEX) {
+            if (context->async != nullptr &&
+                binding->global_context.async_group_index != pto2::resident::ASYNC_INVALID_INDEX) {
                 pto2::resident::AsyncWriter writer{};
                 if (!scheduler_async_begin_prebound_execution(
                         context->async, task_ref, binding->global_context, writer
@@ -641,9 +644,10 @@ __aicore__ bool run_ready_dispatch_loop(
                 }
                 execution_group_index = writer.group_index;
             }
-            if (context->config.shared_context->args_dump_address != 0 &&
+            if (__builtin_expect(dump_address != 0, false) &&
                 !args_dump_boundary(
-                    graph, context, run_control, task_ref, ArgsDumpStage::BEFORE_DISPATCH, binding->global_context
+                    graph, context, run_control, task_ref, ArgsDumpStage::BEFORE_DISPATCH, binding->global_context,
+                    dump_address
                 )) {
                 scheduler_record_error(
                     run_control, task_ref, SchedulerGraphResult::INVALID_ARGUMENTS, &graph, context,
@@ -652,7 +656,21 @@ __aicore__ bool run_ready_dispatch_loop(
                 (void)scheduler_cancel_unstarted_slot<true>(scheduler_state_base, context, slot_index);
                 return false;
             }
-            scheduler_store_barrier();
+            if (local_slot->cluster_mix && function_address != 0) {
+                auto *cell =
+                    WithProfiling && scheduler_protocol_enabled(context) ?
+                        scheduler_prepared_control_at(
+                            scheduler_state_base, context->config.prepared, local_slot->prepared.execution_index
+                        ) :
+                        nullptr;
+                scheduler_mark_mix_kernel_entered(local_slot->prepared, cell);
+            }
+            // MIX entry acquired the SSBUF generation after fan-in. A synchronous
+            // L0 member has only changed private state since that acquire.
+            if (WithProfiling || !local_slot->cluster_mix || function_address == 0 || dump_address != 0 ||
+                pmu_reg_base != 0 || execution_group_index != pto2::resident::ASYNC_INVALID_INDEX ||
+                (context->async != nullptr && local_slot->may_observe_async_inputs))
+                scheduler_store_barrier();
             scalar_prepare.close();
             const bool first_kernel = function_address != 0 && !work_capture.started;
             uint64_t kernel_start =
@@ -662,13 +680,13 @@ __aicore__ bool run_ready_dispatch_loop(
                 work_capture.started = true;
             }
             if (phase_timing_enabled) ++context->profiling->scalar.depth;
-            if (pmu_reg_base != 0) pmu_aicore_begin();
+            if (__builtin_expect(pmu_reg_base != 0, false)) pmu_aicore_begin();
             if (record_protocol && scheduler_protocol_enabled(context))
                 scheduler_execute_protocol_task(
                     scheduler_state_base, context, slot_index, function_address, call->args, binding->local_context
                 );
             else execute_task(function_address, call->args);
-            if (pmu_reg_base != 0) {
+            if (__builtin_expect(pmu_reg_base != 0, false)) {
                 pmu_aicore_end();
                 // PMU records use the logical subtask slot. MIX fixes each subtask to its
                 // named cluster lane, while a pure vector block can run on either AIV.
@@ -682,8 +700,13 @@ __aicore__ bool run_ready_dispatch_loop(
                 commit_executor_trace || phase_timing_enabled || function_address != 0 ? get_sys_cnt_aicore() : 0;
             if (function_address != 0) work_capture.last_end = kernel_end;
             SchedulerScalarScope scalar_seal(context, SchedPhaseKind::ScalarSeal, task_ref, kernel_end);
-            if (commit_executor_trace) stage_task_trace_before_completion(&execution_trace, kernel_start, kernel_end);
-            if (commit_executor_trace) context->profiling->executor_trace = execution_trace;
+            if constexpr (ScheduleTiming) {
+                context->profiling->executor_trace.kernel_start_cycles = kernel_start;
+                context->profiling->executor_trace.kernel_end_cycles = kernel_end;
+            } else if (__builtin_expect(commit_executor_trace, false)) {
+                stage_task_trace_before_completion(&execution_trace, kernel_start, kernel_end);
+                context->profiling->executor_trace = execution_trace;
+            }
             // The kernel receives only call->args and its GM contexts. No
             // private slot/admission address escapes, and this core cannot run
             // its scheduler while inside the kernel. Dispatch's validated task
@@ -698,71 +721,79 @@ __aicore__ bool run_ready_dispatch_loop(
                         run_control, task_ref, scheduler_async_error_result(context->async), &graph, context,
                         SchedulerErrorSite::ASYNC_SEAL_FAILED, local_slot
                     );
-                    (void)scheduler_complete_own_slot<record_protocol, true, false>(
+                    (void)scheduler_complete_lane_execution<record_protocol, false, WithProfiling>(
                         graph, scheduler_state_base, context, run_control, slot_index, profiling_level
                     );
                     return false;
                 }
             }
-            if (context->config.shared_context->args_dump_address != 0 &&
+            if (__builtin_expect(dump_address != 0, false) &&
                 !args_dump_boundary(
-                    graph, context, run_control, task_ref, ArgsDumpStage::AFTER_COMPLETION, binding->global_context
+                    graph, context, run_control, task_ref, ArgsDumpStage::AFTER_COMPLETION, binding->global_context,
+                    dump_address
                 )) {
                 scheduler_record_error(
                     run_control, task_ref, SchedulerGraphResult::INVALID_ARGUMENTS, &graph, context,
                     SchedulerErrorSite::ARGS_DUMP_REFUSED
                 );
-                (void)scheduler_complete_own_slot<record_protocol, true, false>(
+                (void)scheduler_complete_lane_execution<record_protocol, false, WithProfiling>(
                     graph, scheduler_state_base, context, run_control, slot_index, profiling_level
                 );
                 return false;
             }
-            const bool possible_async = execution_group_index != pto2::resident::ASYNC_INVALID_INDEX;
-            local_slot->completion_credits = 1 + static_cast<uint8_t>(possible_async && !has_deferred);
-            if (possible_async && !has_deferred && local_slot->cluster_mix) {
-                const auto *counter = scheduler_completion_counter_at(
+            const bool sealed_empty = execution_group_index != pto2::resident::ASYNC_INVALID_INDEX && !has_deferred;
+            if (sealed_empty && local_slot->cluster_mix) {
+                const auto *counter = scheduler_execution_counter_at(
                     scheduler_state_base, context->config.completion_counters_offset, task_ref
                 );
-                if (counter != nullptr &&
+                if (scheduler_execution_uses_counter(counter) &&
                     !scheduler_counter_publish_condition(
                         scheduler_state_base, *counter, task_ref, local_slot->block_idx, local_slot->subtask_slot,
                         context->config.task_metadata_offset,
-                        context->profiling == nullptr ? 0 : context->profiling->protocol_layout_offset,
-                        static_cast<uint32_t>(context->worker_id()), false
+                        __builtin_expect(context->profiling == nullptr, true) ?
+                            0 :
+                            context->profiling->protocol_layout_offset,
+                        worker_id, false
                     )) {
                     scheduler_record_error(
                         run_control, task_ref, SchedulerGraphResult::INVALID_ARGUMENTS, &graph, context,
                         SchedulerErrorSite::ASYNC_SEAL_FAILED, local_slot
                     );
-                    (void)scheduler_complete_own_slot<record_protocol, true, false>(
+                    (void)scheduler_complete_lane_execution<record_protocol, false>(
                         graph, scheduler_state_base, context, run_control, slot_index, profiling_level
                     );
                     return false;
                 }
             }
             scalar_seal.close();
-            if (context->async != nullptr) ++context->async->business_returns;
             SchedulerScalarScope scalar_completions(context, SchedPhaseKind::ScalarCompletions, task_ref);
             const bool completion_ok =
                 record_protocol && scheduler_protocol_enabled(context) ?
-                    scheduler_complete_own_slot<true, true>(
-                        graph, scheduler_state_base, context, run_control, slot_index, profiling_level
+                    scheduler_complete_lane_execution<true>(
+                        graph, scheduler_state_base, context, run_control, slot_index, profiling_level, sealed_empty
                     ) :
-                    scheduler_complete_own_slot<false, true>(
-                        graph, scheduler_state_base, context, run_control, slot_index, profiling_level
+                    scheduler_complete_lane_execution<false, true, WithProfiling>(
+                        graph, scheduler_state_base, context, run_control, slot_index, profiling_level, sealed_empty
                     );
             scalar_completions.close();
             if (!completion_ok) return false;
+            context->previous_round_idle = false;
             if (phase_timing_enabled) publish_deferred_idle_activity(scheduler_state_base, context, stats);
-            boundary = check_boundary();
+            boundary = check_exit_or_error();
+            if (boundary == Boundary::Proceed && context->is_mix_coordinator() &&
+                !scheduler_continue_coordinator_head(
+                    graph, scheduler_state_base, context, run_control, profiling_level,
+                    slot_index >= SCHEDULER_CLUSTER_MIX_EXECUTION, &selected
+                ))
+                return false;
             continue;
         }
 
-        if (!service_async(scheduler_progress)) return false;
         if (phase_timing_enabled) publish_deferred_idle_activity(scheduler_state_base, context, stats);
+        context->previous_round_idle = !scheduler_progress;
         if (scheduler_progress) {
             scalar_iteration.progress = true;
-            boundary = check_boundary();
+            boundary = check_exit_or_error();
             continue;
         }
         if (phase_timing_enabled) {
@@ -771,14 +802,14 @@ __aicore__ bool run_ready_dispatch_loop(
                 idle_active = true;
             }
         }
-        boundary = check_boundary();
+        boundary = check_exit_or_error();
     }
     return boundary != Boundary::Error;
 }
 
 struct SchedulerNoProfilingState {};
 
-template <bool WithProfiling, bool WithNativeGraph>
+template <bool WithProfiling, bool WithNativeGraph, bool ScheduleTiming = false>
 __aicore__ __attribute__((noinline)) void run_resident_scheduler(
     __gm__ SchedulerWorkerContext *context, __gm__ SchedulerRunControl *run_control, __gm__ void *scheduler_state_base,
     uint64_t observed_profiling_level, uint64_t aicore_entry_cycles, AicoreWorkWindow *work_window
@@ -792,22 +823,26 @@ __aicore__ __attribute__((noinline)) void run_resident_scheduler(
 #endif
     // Each resident translation unit owns its block-local observer slot. A prior
     // aborted launch may not have unwound the binding before this invocation.
+    static_assert(!WithNativeGraph || SchedulerResidentGraph<>::supports_native);
     static_assert(WithProfiling || !kSchedulerScalarInstrumentation);
     scheduler_scalar_bind(nullptr);
-    const uint64_t profiling_level = WithProfiling ? observed_profiling_level : 0;
+    const uint64_t profiling_level = ScheduleTiming ? SCHEDULER_PROFILING_SCHEDULE_TIMING_LEVEL :
+                                     WithProfiling  ? observed_profiling_level :
+                                                      0;
     constexpr bool record_protocol = WithProfiling && kSchedulerScalarInstrumentation;
     const bool phase_timing_enabled =
         kSchedulerScalarInstrumentation && scheduler_phase_timing_enabled(profiling_level);
     // READY publishes this run's timeout; no writer changes it during execution.
     const uint64_t timeout_cycles = scheduler_gm_query(run_control->scheduler_timeout_cycles);
     scheduler_observe_cache_line(&context->graph_task_count);
+    if constexpr (WithNativeGraph) scheduler_observe_cache_line(&context->native_graph_address);
     const SchedulerGraphView graph{
         context->graph_storage_address,
         context->graph_task_count,
         context->task_window_last_index,
-        context->scheduler_state_base_address,
+        WithNativeGraph ? context->native_graph_address : 0,
         WithNativeGraph ? context->native_header_offset : 0,
-        context->scheduler_state_bytes,
+        WithNativeGraph ? context->native_graph_bytes : 0,
         static_cast<uint32_t>(context->original_task_count),
     };
     SchedulerWorkerStats stats{};
@@ -819,13 +854,16 @@ __aicore__ __attribute__((noinline)) void run_resident_scheduler(
     constexpr size_t resident_state_bytes = sizeof(graph) + sizeof(stats) + sizeof(profile) +
                                             sizeof(scheduler_local_state) + sizeof(scalar_binding) + sizeof(async);
     static_assert(resident_state_bytes < 0x8000, "resident scheduler state exhausts the A5 AICore stack");
-    if constexpr (WithProfiling) scheduler_local_state.profiling = &profile;
+    if constexpr (WithProfiling) {
+        profile.capture_l2 = profiling_level == SCHEDULER_PROFILING_SCHEDULE_TIMING_LEVEL;
+        scheduler_local_state.profiling = &profile;
+    }
     // READY publishes a new image even when its GM address was used by an older
     // run. Observe it before local-config validation reads the native header.
     const bool native_extent_valid =
         graph.native_header_offset == 0 ||
         scheduler_native_header_extent_valid(
-            graph.scheduler_state_address, graph.scheduler_state_bytes, graph.native_header_offset
+            graph.native_graph_address, graph.native_graph_bytes, graph.native_header_offset
         );
     bool config_valid =
         native_extent_valid &&
@@ -838,6 +876,7 @@ __aicore__ __attribute__((noinline)) void run_resident_scheduler(
                     scheduler_state_base, scheduler_gm_query(profile.scalar.buffer->scalar_records_offset)
                 );
                 profile.scalar.window_start = aicore_entry_cycles;
+                profile.scalar.capture_trace_control = profiling_level >= 4;
                 profile.scalar.function_min_cycles =
                     profiling_level >= 4 ? 0 : PLATFORM_PROF_SYS_CNT_FREQ / UINT64_C(1000000);
                 scalar_binding.attach(&profile.scalar);
@@ -858,11 +897,10 @@ __aicore__ __attribute__((noinline)) void run_resident_scheduler(
         if (config_valid && async.layout != nullptr) {
             async.completion_counters_offset = context->completion_counters_offset;
             async.task_metadata_offset = context->task_metadata_offset;
-            async.protocol_layout_offset = scheduler_local_state.profiling == nullptr ?
+            async.protocol_layout_offset = __builtin_expect(scheduler_local_state.profiling == nullptr, true) ?
                                                0 :
                                                scheduler_local_state.profiling->protocol_layout_offset;
             async.worker_index = static_cast<uint32_t>(context->worker_index);
-            async.check_cursor = static_cast<uint32_t>(context->worker_index % async.layout->group_count);
             scheduler_local_state.async = &async;
         }
         if (config_valid && summary->mix_task_count != 0)
@@ -875,7 +913,7 @@ __aicore__ __attribute__((noinline)) void run_resident_scheduler(
         );
     const uint32_t cluster_lane = scheduler_local_state.config.self_lane;
     if (config_valid) {
-        if (!bootstrap_ready_graph<WithNativeGraph, WithProfiling>(
+        if (!bootstrap_ready_graph<WithNativeGraph, WithProfiling, ScheduleTiming>(
                 graph, scheduler_state_base, &scheduler_local_state, run_control,
                 scheduler_local_state.config.runtime_worker_count, &stats, profiling_level
             )) {
@@ -915,7 +953,7 @@ __aicore__ __attribute__((noinline)) void run_resident_scheduler(
                     SchedulerErrorSite::EXECUTOR_INVALID_DISPATCH_SLOT
                 );
             } else {
-                (void)run_ready_dispatch_loop<WithNativeGraph, WithProfiling>(
+                (void)run_ready_dispatch_loop<WithNativeGraph, WithProfiling, ScheduleTiming>(
                     graph, scheduler_state_base, &scheduler_local_state, run_control, &stats, profiling_level
                 );
             }
@@ -929,8 +967,7 @@ __aicore__ __attribute__((noinline)) void run_resident_scheduler(
     while (stats.exit_observed_cycles == 0 &&
            static_cast<uint32_t>(read_reg(RegId::DATA_MAIN_BASE)) != AICORE_EXIT_SIGNAL) {
         if (scheduler_watchdog_expired(exit_wait_start, get_sys_cnt_aicore(), timeout_cycles)) {
-            const auto &group = scheduler_local_state.cluster_mix;
-            const int64_t task = group.phase == SchedulerGmMixPhase::IDLE ? SCHEDULER_TASK_REF_INVALID : group.task_ref;
+            const int64_t task = scheduler_unretired_mix_task(scheduler_local_state);
             scheduler_record_error(
                 run_control, task, SchedulerGraphResult::TIMEOUT, &graph, &scheduler_local_state,
                 SchedulerErrorSite::EXIT_WAIT_TIMEOUT
@@ -977,6 +1014,10 @@ __aicore__ __attribute__((noinline)) void run_resident_scheduler(
             }
             SPIN_WAIT_HINT();
         }
+    }
+    if constexpr (WithProfiling) {
+        if (config_valid && (phase_timing_enabled || scheduler_protocol_enabled(&scheduler_local_state)))
+            scheduler_snapshot_counter_completions(graph, scheduler_state_base, &scheduler_local_state, run_control);
     }
     if (phase_timing_enabled) publish_worker_stats(context, stats);
     if constexpr (record_protocol) {

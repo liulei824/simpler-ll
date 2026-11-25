@@ -19,7 +19,7 @@ inline constexpr uint32_t SCHEDULER_CONTROL_NODE_BUDGET = 8;
 // Control and inline nodes have no runtime argument construction or kernel.
 // A ready node may publish an idempotent notification before the CAS that
 // assigns its unique canonical accounting responsibility.
-static inline __aicore__ bool scheduler_service_controls(
+static inline __aicore__ bool scheduler_progress_graph_controls(
     const SchedulerGraphAccess &graph, __gm__ void *base, SchedulerLocalState *local, __gm__ SchedulerRunControl *run,
     uint64_t profiling_level, bool *progress
 ) {
@@ -34,7 +34,7 @@ static inline __aicore__ bool scheduler_service_controls(
         const auto &metadata = *scheduler_task_metadata_at(base, local, ref);
         const bool inline_task = scheduler_task_is_inline(metadata.flags);
         if (!inline_task) {
-            if (graph.native_header_offset == 0) continue;
+            if (!scheduler_resident_graph_is_native(graph)) continue;
             SchedulerNodeKind kind{};
             if (scheduler_node_kind(graph, ref, &kind) != SchedulerGraphResult::OK) return false;
             if (!scheduler_node_is_control(kind)) continue;
@@ -51,11 +51,10 @@ static inline __aicore__ bool scheduler_service_controls(
         auto &cached = local->control_fanin_tags[static_cast<uint64_t>(ref) % SCHEDULER_TASK_PROOF_CACHE_COUNT];
         const uint32_t cached_prefix = cached >> 32 == tag ? static_cast<uint32_t>(cached) : 0;
         uint32_t next_fanin = cached_prefix;
-        bool ready = false;
-        if (!scheduler_observe_fanin_prefix(graph, base, local, run, ref, fanin, next_fanin, &ready)) return false;
+        if (!scheduler_observe_fanin_prefix(graph, base, local, run, ref, fanin, next_fanin)) return false;
         // A zero-progress visitor cannot displace another control's positive proof.
         if (next_fanin != cached_prefix) cached = (tag << 32) | next_fanin;
-        if (!ready) continue;
+        if (next_fanin != fanin.count) continue;
         const bool record = scheduler_protocol_enabled(local);
         auto *notification = scheduler_done_notification_at(base, local, ref);
         if (notification != nullptr) {
@@ -72,9 +71,17 @@ static inline __aicore__ bool scheduler_service_controls(
             }
         }
         scheduler_cache_barrier();
-        if (notification != nullptr) scheduler_notify_done(*notification);
-        // No yield or error-return separates publication from this accounting
-        // attempt. A losing CAS means another publisher already owns the count.
+        if (notification != nullptr) {
+            scheduler_notify_done(*notification);
+            // Every observer consumes SET. Only protocol capture needs a unique accounting actor.
+            if (!record) {
+                scheduler_remember_task_proof(local, ref, SchedulerTaskProof::DONE);
+                *progress = true;
+                continue;
+            }
+        }
+        // A GM-backed completion or a protocol actor still needs a unique transition.
+        // Only the winning CAS records the control-node completion actor.
         const uint64_t before = record ? scheduler_protocol_cycles(local) : 0;
         const uint64_t previous = scheduler_gm_compare_exchange(
             control->completion_state, scheduler_completion_initial_state(1), scheduler_completion_completed_state(1)
@@ -97,7 +104,6 @@ static inline __aicore__ bool scheduler_service_controls(
             scheduler_protocol_task_actor(base, local, ref, flags, false, after);
         }
         scheduler_remember_task_proof(local, ref, SchedulerTaskProof::DONE);
-        scheduler_report_task_completed(run);
         *progress = true;
     }
     return true;
