@@ -4472,11 +4472,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
 
         def serve_terminal_host_cleanup():
             mappings = import_registry.host_mappings
-            if not isinstance(mappings, ChildHostMappings):
+            # Child host mappings outlive an empty MAP cache: the parent can
+            # still owe NONE/H2D cleanup. A provider store that still holds
+            # records does too. Delegated release arrives as a cleanup control
+            # on the loop below, and SHUTDOWN is broadcast only after the
+            # parent sweep returns. Read the store before this process sweeps.
+            if not isinstance(mappings, ChildHostMappings) and not provider_region_store.holds_resources:
                 return
-            # The parent can retain cleanup obligations after NONE/H2D uses
-            # retire. Keep the endpoint until the parent completes its protocol
-            # and shuts down the transport, even without cached MAP resources.
             cleanup_controls = {
                 _CTRL_HOST_DDR,
                 _CTRL_CCU_DOMAIN,
