@@ -524,6 +524,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         cw=SimpleNamespace(_submit_chip_run_materialized=native),
         _mailbox_store_i32=Mock(),
         _write_entry_error=Mock(),
+        publish_entry_error=Mock(),
         staged_runs={},
     )
     if outcome == "materialization-failed":

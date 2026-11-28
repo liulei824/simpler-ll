@@ -10924,8 +10924,25 @@ class Worker:
         return self._run_endpoint_identities.pop(int(run_id), None)
 
     def _poison_worker_chip_region_from_endpoint_error(
-        self, exc: BaseException, resources: _RunResources | None = None
+        self, exc: BaseException, resources: _RunResources | None = None, *, run_id: int | None = None
     ) -> bool:
+        # Consume this run's identity first. It selects one worker-owned
+        # instance; every other result stays on the text route below.
+        if run_id is not None:
+            identity = self._consume_run_endpoint_identity(int(run_id))
+            if identity is not None:
+                try:
+                    instance = self._region_instance_registry.worker_owned_instance_for_endpoint(
+                        int(identity["device_id"]),
+                        int(identity["provider_resource_id"]),
+                    )
+                except MaterializationError:
+                    instance = None
+                if instance is not None:
+                    if instance._data_plane_error is None:
+                        instance._data_plane_error = exc
+                    instance._note_run_failed()
+                    return True
         match = _WORKER_CHIP_ENDPOINT_ERROR_REGION_RE.search(str(exc))
         if match is None:
             return False
@@ -10948,6 +10965,16 @@ class Worker:
             exc,
         )
         return True
+
+    def _note_live_worker_owned_regions_run_failed(self) -> None:
+        """A run failed and no narrower route claimed it. Every still-live worker-owned region is unusable.
+
+        The run fence still does not reclaim those regions.
+        """
+        registry = self._region_instance_registry
+        for instance in registry._iter_run(registry.worker_scope):
+            if instance._state is RegionInstanceState.LIVE:
+                instance._note_run_failed()
 
     def _register_worker_chip_orch_comm_host_buffer(self, handle) -> None:
         if not isinstance(handle, Buffer):
@@ -16019,7 +16046,9 @@ class Worker:
                 if native_error is not None:
                     if self._poison_spsc_queue_from_endpoint_error(native_error, resources):
                         return
-                    self._poison_worker_chip_region_from_endpoint_error(native_error, resources)
+                    if self._poison_worker_chip_region_from_endpoint_error(native_error, resources, run_id=run_id):
+                        return
+                    self._note_live_worker_owned_regions_run_failed()
 
             def _release_native_run() -> None:
                 if orch is None:

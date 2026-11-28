@@ -20,6 +20,7 @@ from .comm_region import (
     RegionInstanceState,
     SignalTestResult,
     WaitCmp,
+    WorkerOwnedRegionReason,
     _RegionControlContextError,
 )
 
@@ -166,6 +167,11 @@ class WorkerChipOrchRegion:
             raise RuntimeError(f"L3-L2 region {self.region_id} expired after orchestration run")
         if self._released:
             raise RuntimeError(f"L3-L2 region {self.region_id} has been released")
+        if self._worker_owned and self._instance._unusable_reason is WorkerOwnedRegionReason.RUN_FAILED:
+            raise RuntimeError(
+                f"L3-L2 worker-owned region {self.region_id} is unusable because the previous run failed; "
+                "release it and create another"
+            )
         if self._instance.data_plane_error is not None:
             if self._owner._region_instance_registry.is_worker_owned(self._instance):
                 raise RuntimeError(f"L3-L2 worker-owned region {self.region_id} is poisoned")

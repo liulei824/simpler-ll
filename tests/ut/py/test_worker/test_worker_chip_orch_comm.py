@@ -3992,3 +3992,167 @@ def test_releasing_another_workers_region_from_the_owners_callback_is_refused(mo
             _release_started_worker(owner, owner_shm)
         finally:
             _release_started_worker(other, other_shm)
+
+
+class _RunReleaseRecorder:
+    def __init__(self) -> None:
+        self.released: list[int] = []
+
+    def _release_run(self, run_id: int) -> None:
+        self.released.append(int(run_id))
+
+
+def _finalize_recorded_run(worker: Worker, resources, run_id: int, native_error: Optional[BaseException]):
+    previous = worker._orch
+    recorder = _RunReleaseRecorder()
+    worker._orch = recorder
+    try:
+        handle = worker_module.RunHandle(worker, run_id, (), resources)
+        worker._accepted_run_handles.add(handle)
+        return worker._finalize_run_handle(handle, run_id, native_error), recorder
+    finally:
+        worker._orch = previous
+
+
+def _install_scribbling_payload_read(monkeypatch, reads: list[int]) -> None:
+    monkeypatch.setattr(worker_module, "_worker_host_mapped_region_import_sim", lambda *_args: 99)
+
+    def copy_from(_handle, _offset, host_ptr, nbytes):
+        reads.append(int(nbytes))
+        ctypes.memset(int(host_ptr), 0xAB, int(nbytes))
+
+    monkeypatch.setattr(comm_region, "_host_vmm_copy_from", copy_from)
+    monkeypatch.setattr(comm_region, "_host_vmm_copy_to", lambda *_args: None)
+    monkeypatch.setattr(comm_region, "_region_counter_notify", lambda *_args: None)
+    monkeypatch.setattr(comm_region, "_region_counter_test", lambda *_args: (True, 0))
+
+
+def _sentinel_host_payload():
+    storage = ctypes.create_string_buffer(b"\x11" * 16)
+    payload = wrap_fork_inherited(ctypes.addressof(storage), 16, mint_owner_instance_id(), 1, "L3")
+    return storage, payload
+
+
+def _assert_first_read_raises_run_failed(worker: Worker, region, reads: list[int]) -> None:
+    storage, payload = _sentinel_host_payload()
+    before = bytes(storage)
+    with pytest.raises(RuntimeError) as exc:
+        with worker._worker_chip_region_host_access():
+            region.payload_read(0, payload, nbytes=8)
+    assert str(exc.value) == (
+        f"L3-L2 worker-owned region {region.region_id} is unusable because the previous run failed; "
+        "release it and create another"
+    )
+    assert reads == []
+    assert bytes(storage) == before
+
+
+def test_a_run_failure_refuses_the_first_worker_owned_read(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    reads: list[int] = []
+    try:
+        _install_scribbling_payload_read(monkeypatch, reads)
+        resources = worker_module._RunResources()
+        worker._building_run_resources = resources
+        run_owned = worker._create_worker_chip_region(0, 64, 128)
+        worker._building_run_resources = None
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        other = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        assert region._instance._unusable_reason is None
+        assert other._instance._unusable_reason is None
+        result, _recorder = _finalize_recorded_run(worker, resources, 3, RuntimeError("run failed"))
+        assert result is not None
+        registry = worker._region_instance_registry
+        assert region.expired is False
+        assert other.expired is False
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert other._instance._state is comm_region.RegionInstanceState.LIVE
+        assert region._instance._unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+        assert other._instance._unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+        assert id(region._instance) in registry._instances
+        assert id(other._instance) in registry._instances
+        with pytest.raises(RuntimeError) as expired:
+            run_owned.descriptor_scalars()
+        assert str(expired.value) == f"L3-L2 region {run_owned.region_id} expired after orchestration run"
+        _assert_first_read_raises_run_failed(worker, region, reads)
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_lane_poison_fatal_marks_the_worker_owned_region_run_failed(monkeypatch):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    reads: list[int] = []
+    try:
+        _install_scribbling_payload_read(monkeypatch, reads)
+        resources = worker_module._RunResources()
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        failure = RuntimeError("finalize_native_run failed with code 507018")
+        result, _recorder = _finalize_recorded_run(worker, resources, 5, failure)
+        assert result is failure
+        assert region._instance._unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+        _assert_first_read_raises_run_failed(worker, region, reads)
+    finally:
+        _release_started_worker(worker, shm)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        comm_region.WorkerOwnedRegionReason.PEER_RELEASED,
+        comm_region.WorkerOwnedRegionReason.FATE_UNKNOWN,
+    ],
+)
+def test_run_failed_does_not_overwrite_a_more_specific_reason(monkeypatch, reason):
+    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    try:
+        _install_scribbling_payload_read(monkeypatch, [])
+        resources = worker_module._RunResources()
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        region._instance._unusable_reason = reason
+        result, _recorder = _finalize_recorded_run(worker, resources, 9, RuntimeError("run failed"))
+        assert result is not None
+        assert region._instance._unusable_reason is reason
+        assert region._instance._state is comm_region.RegionInstanceState.LIVE
+        assert id(region._instance) in worker._region_instance_registry._instances
+    finally:
+        _release_started_worker(worker, shm)
+
+
+def test_a_run_failed_worker_owned_region_releases_once_and_its_replacement_completes_a_run(monkeypatch):
+    worker, shm, fake_c_worker = _make_started_sim_worker()
+    reads: list[int] = []
+    writes: list[int] = []
+    try:
+        _install_scribbling_payload_read(monkeypatch, reads)
+
+        def copy_to(_handle, _offset, _src, nbytes):
+            writes.append(int(nbytes))
+
+        monkeypatch.setattr(comm_region, "_host_vmm_copy_to", copy_to)
+        resources = worker_module._RunResources()
+        region = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        result, _recorder = _finalize_recorded_run(worker, resources, 6, RuntimeError("run failed"))
+        assert result is not None
+        assert region._instance._unusable_reason is comm_region.WorkerOwnedRegionReason.RUN_FAILED
+        assert id(region._instance) in worker._region_instance_registry._instances
+        worker._release_owned_worker_chip_region(region)
+        assert fake_c_worker.release_calls == [(0, 1)]
+        assert len(fake_c_worker.release_calls) == 1
+        assert region._instance._state is comm_region.RegionInstanceState.CLOSED
+        assert id(region._instance) not in worker._region_instance_registry._instances
+        replacement = worker._create_owned_worker_chip_region(worker_id=0, payload_bytes=64, counter_bytes=128)
+        success, recorder = _finalize_recorded_run(worker, worker_module._RunResources(), 7, None)
+        assert success is None
+        assert recorder.released == [7]
+        assert replacement._instance._state is comm_region.RegionInstanceState.LIVE
+        assert replacement._instance._unusable_reason is None
+        assert id(replacement._instance) in worker._region_instance_registry._instances
+        assert len(fake_c_worker.release_calls) == 1
+        _storage, payload = _sentinel_host_payload()
+        with worker._worker_chip_region_host_access():
+            replacement.payload_write(0, payload, nbytes=8)
+        assert writes == [8]
+    finally:
+        _release_started_worker(worker, shm)

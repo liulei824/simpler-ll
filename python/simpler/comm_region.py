@@ -318,6 +318,14 @@ class RegionInstanceState(str, Enum):
     CLOSE_FAILED = "CLOSE_FAILED"
 
 
+class WorkerOwnedRegionReason(str, Enum):
+    """Why a worker-owned region refuses host data-plane access. Unset means none."""
+
+    RUN_FAILED = "run_failed"
+    PEER_RELEASED = "peer_released"
+    FATE_UNKNOWN = "fate_unknown"
+
+
 class RefusalReason(str, Enum):
     UNSUPPORTED_PLAN = "UNSUPPORTED_PLAN"
     NEEDS_DELEGATION = "NEEDS_DELEGATION"
@@ -514,6 +522,28 @@ class RegionInstanceRegistry:
             instance._data_plane_error = error
         return instance
 
+    def worker_owned_instance_for_endpoint(self, device_id: int, provider_resource_id: int) -> RegionInstance:
+        """Return the one worker-owned instance for this device and provider resource.
+
+        Per-orch instances are not scanned. No match raises
+        ``no region instance for resource ...``. More than one match raises
+        ``duplicate region instances for resource ...``.
+        """
+        device = int(device_id)
+        resource_id = int(provider_resource_id)
+        matches = [
+            instance
+            for instance in self._iter_run(self.worker_scope)
+            if int(instance.provider_resource_id) == resource_id
+            and instance._delegated_provider_device_id is not None
+            and int(instance._delegated_provider_device_id) == device
+        ]
+        if not matches:
+            raise MaterializationError(f"no region instance for resource {resource_id}")
+        if len(matches) > 1:
+            raise MaterializationError(f"duplicate region instances for resource {resource_id}")
+        return matches[0]
+
     def record_data_plane_failure_by_allocation_identity(
         self,
         run_scope: object,
@@ -592,6 +622,7 @@ class RegionInstance:
         self._ever_live = False
         self._provider_release_committed = False
         self._data_plane_error: BaseException | None = None
+        self._unusable_reason: WorkerOwnedRegionReason | None = None
 
     @property
     def state(self) -> RegionInstanceState:
@@ -616,6 +647,11 @@ class RegionInstance:
     @property
     def data_plane_error(self) -> BaseException | None:
         return self._data_plane_error
+
+    def _note_run_failed(self) -> None:
+        """Record that the previous run failed, unless a more specific reason is already set."""
+        if self._unusable_reason is None:
+            self._unusable_reason = WorkerOwnedRegionReason.RUN_FAILED
 
     def local_view(self, part: RegionPartKind) -> RegionPartLocalView | None:
         if self._state is not RegionInstanceState.LIVE:

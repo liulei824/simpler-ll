@@ -3282,3 +3282,156 @@ def test_record_data_plane_failure_on_the_worker_scope_matches_once(region_worke
     found = registry.record_data_plane_failure(registry.worker_scope, instance.provider_resource_id, error)
     assert found is instance
     assert instance.data_plane_error is error
+
+
+def _two_worker_owned(worker: Worker, *, device_a: int, device_b: int, resource_id: int = 1):
+    first = _materialize_default_region(worker, worker_owned=True)
+    second = _materialize_default_region(worker, worker_owned=True)
+    assert type(first._delegated_provider_device_id) is int
+    assert type(second._delegated_provider_device_id) is int
+    first._provider_resource_id = int(resource_id)
+    second._provider_resource_id = int(resource_id)
+    first._delegated_provider_device_id = int(device_a)
+    second._delegated_provider_device_id = int(device_b)
+    return first, second
+
+
+def _note_identity(worker: Worker, run_id: int, device_id: int, resource_id: int) -> None:
+    worker._run_endpoint_identities[int(run_id)] = {
+        "device_id": int(device_id),
+        "kind": 2,
+        "op": 3,
+        "provider_resource_id": int(resource_id),
+    }
+
+
+_BARE_FATAL = "finalize_native_run failed with code 507018"
+
+
+def test_endpoint_identity_routes_only_the_instance_on_that_device(region_worker):
+    worker, calls, _leases = region_worker()
+    on_device_0, on_device_1 = _two_worker_owned(worker, device_a=0, device_b=1)
+    registry = worker._region_instance_registry
+    with pytest.raises(MaterializationError) as missing:
+        registry.worker_owned_instance_for_endpoint(7, 1)
+    assert str(missing.value) == "no region instance for resource 1"
+    assert registry.worker_owned_instance_for_endpoint(0, 1) is on_device_0
+    error = RuntimeError(_BARE_FATAL)
+    _note_identity(worker, 11, 0, 1)
+    assert worker._poison_worker_chip_region_from_endpoint_error(error, _RunResources(), run_id=11) is True
+    assert on_device_0.data_plane_error is error
+    assert on_device_1.data_plane_error is None
+    assert worker._ordered_cleanup_error is None
+    assert worker._run_endpoint_identity(11) is None
+    assert [item for item in calls if item[0] == "release"] == []
+
+
+def test_consumed_endpoint_identity_does_not_route_a_reused_entry(region_worker):
+    from _task_interface import (  # pyright: ignore[reportMissingImports]
+        _ENDPOINT_FAILURE_IDENTITY_MAGIC,
+        _note_mailbox_endpoint_identity,
+    )
+    from simpler.task_interface import MAILBOX_RUN_ENTRY_STRIDE
+    from simpler.worker import (
+        _OFF_ENTRY_ENDPOINT_DEVICE_ID,
+        _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC,
+        _OFF_ENTRY_ENDPOINT_KIND,
+        _OFF_ENTRY_ENDPOINT_OP,
+        _OFF_ENTRY_ENDPOINT_RESOURCE_ID,
+        _OFF_ENTRY_RUN_ID,
+    )
+
+    worker, _calls, _leases = region_worker()
+    on_device_0, on_device_1 = _two_worker_owned(worker, device_a=0, device_b=1)
+    entry = bytearray(MAILBOX_RUN_ENTRY_STRIDE)
+    struct.pack_into("=Q", entry, _OFF_ENTRY_RUN_ID, 101)
+    struct.pack_into(
+        "=IIIIQ",
+        entry,
+        _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC,
+        _ENDPOINT_FAILURE_IDENTITY_MAGIC,
+        2,
+        3,
+        0,
+        1,
+    )
+    _note_mailbox_endpoint_identity(bytes(entry))
+    worker._adopt_mailbox_endpoint_identity(101)
+    first = RuntimeError(_BARE_FATAL)
+    assert worker._poison_worker_chip_region_from_endpoint_error(first, _RunResources(), run_id=101) is True
+    assert on_device_0.data_plane_error is first
+    assert on_device_1.data_plane_error is None
+    assert worker._run_endpoint_identity(101) is None
+
+    on_device_0._data_plane_error = None
+    second = RuntimeError(_BARE_FATAL)
+    assert worker._poison_worker_chip_region_from_endpoint_error(second, _RunResources(), run_id=101) is False
+    assert on_device_0.data_plane_error is None
+    assert on_device_1.data_plane_error is None
+
+    struct.pack_into("=Q", entry, _OFF_ENTRY_RUN_ID, 102)
+    struct.pack_into("=I", entry, _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC, 0)
+    assert struct.unpack_from("=Q", entry, _OFF_ENTRY_ENDPOINT_RESOURCE_ID)[0] == 1
+    assert struct.unpack_from("=I", entry, _OFF_ENTRY_ENDPOINT_DEVICE_ID)[0] == 0
+    assert struct.unpack_from("=I", entry, _OFF_ENTRY_ENDPOINT_KIND)[0] == 2
+    assert struct.unpack_from("=I", entry, _OFF_ENTRY_ENDPOINT_OP)[0] == 3
+    _note_mailbox_endpoint_identity(bytes(entry))
+    worker._adopt_mailbox_endpoint_identity(102)
+    assert worker._run_endpoint_identity(102) is None
+    third = RuntimeError(_BARE_FATAL)
+    assert worker._poison_worker_chip_region_from_endpoint_error(third, _RunResources(), run_id=102) is False
+    assert on_device_0.data_plane_error is None
+    assert on_device_1.data_plane_error is None
+    assert worker._ordered_cleanup_error is None
+    assert str(third) == _BARE_FATAL
+    assert third.__cause__ is None
+    assert getattr(third, "__notes__", []) == []
+
+
+def test_two_instances_on_one_device_stay_on_the_text_route(region_worker):
+    worker, _calls, _leases = region_worker()
+    first, second = _two_worker_owned(worker, device_a=0, device_b=0)
+    registry = worker._region_instance_registry
+    with pytest.raises(MaterializationError) as duplicate:
+        registry.worker_owned_instance_for_endpoint(0, 1)
+    assert str(duplicate.value) == "duplicate region instances for resource 1"
+    error = _endpoint_error(1)
+    _note_identity(worker, 21, 0, 1)
+    assert worker._poison_worker_chip_region_from_endpoint_error(error, _RunResources(), run_id=21) is True
+    assert first.data_plane_error is None
+    assert second.data_plane_error is None
+    assert worker._run_endpoint_identity(21) is None
+    assert str(worker._ordered_cleanup_error) == (
+        "region instance: data-plane failure routing failed for resource 1; no further work is admitted"
+    )
+    assert str(error) == ("L3-L2 endpoint error op=payload_write kind=5 region=1 msg=issued local operation failed")
+    assert error.__cause__ is None
+    assert getattr(error, "__notes__", []) == []
+
+
+def test_per_orch_endpoint_failure_text_matches_the_existing_sentence(region_worker):
+    worker, _calls, _leases = region_worker()
+    resources = _RunResources()
+    worker._building_run_resources = resources
+    try:
+        instance = _materialize_default_region(worker)
+    finally:
+        worker._building_run_resources = None
+    resource_id = int(instance.provider_resource_id)
+    error = _endpoint_error(resource_id)
+    _note_identity(worker, 31, 0, 1)
+    assert worker._poison_worker_chip_region_from_endpoint_error(error, resources, run_id=31) is True
+    assert worker._run_endpoint_identity(31) is None
+    assert instance.data_plane_error is error
+    assert str(error) == (
+        f"L3-L2 endpoint error op=payload_write kind=5 region={resource_id} msg=issued local operation failed"
+    )
+    assert error.__cause__ is None
+    assert getattr(error, "__notes__", []) == []
+    region = _orch_region_for(worker, instance)
+    with pytest.raises(RuntimeError) as excinfo:
+        region.descriptor_scalars()
+    assert str(excinfo.value) == f"L3-L2 region {resource_id} is poisoned"
+    assert str(worker._ordered_cleanup_error) == (
+        f"region instance: issued local operation failed for resource {resource_id}; no further work is admitted"
+    )
