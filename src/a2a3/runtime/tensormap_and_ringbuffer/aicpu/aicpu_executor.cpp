@@ -27,6 +27,7 @@
 #include "aicpu/device_log.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_run_result_aicpu.h"
+#include "common/endpoint_failure_identity.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/orch_so_file.h"
 #include "aicpu/platform_entry_args.h"
@@ -42,6 +43,11 @@
 #include "runtime_core.h"
 #include "runtime_types.h"
 #include "shared_memory.h"
+
+static_assert(kEndpointFailureTailBytes == SHARED_MEMORY_ERROR_TAIL_BYTES, "error-tail length drift");
+static_assert(
+    kEndpointFailurePayloadBytes <= DEVICE_RUN_RESULT_PAYLOAD_BYTES, "identity payload exceeds the result region"
+);
 
 // Performance profiling headers
 #include "aicpu/chip_swimlane_collector_aicpu.h"
@@ -797,6 +803,7 @@ AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx, EntryArgs
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
             }
+            endpoint_failure_identity_reset();
 
             // AICore completion mailbox lives in the pooled arena, so its
             // head/tail/seq survive across runs and stay monotonic. We do
@@ -1164,6 +1171,7 @@ void AicpuExecutor::snapshot_run_terminal(Runtime *runtime) {
     const bool normal_path = normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
     const RunTerminalSelection selection = run_terminal_select(normal_path, header_status, terminal_);
 
+    uint8_t published[kEndpointFailurePayloadBytes];
     const uint8_t *payload = nullptr;
     size_t payload_bytes = 0;
     if (selection.verdict == DeviceRunVerdict::Error && runtime != nullptr) {
@@ -1171,8 +1179,11 @@ void AicpuExecutor::snapshot_run_terminal(Runtime *runtime) {
         if (sm != nullptr) {
             // The header is reset by whichever run occupies the arena next, so
             // the scene is copied out of it here rather than read in place.
-            payload = reinterpret_cast<const uint8_t *>(sm) + SHARED_MEMORY_ERROR_TAIL_OFFSET;
-            payload_bytes = SHARED_MEMORY_ERROR_TAIL_BYTES;
+            // A trusted identity is appended after the error tail.
+            const auto *tail = reinterpret_cast<const uint8_t *>(sm) + SHARED_MEMORY_ERROR_TAIL_OFFSET;
+            payload_bytes =
+                endpoint_failure_compose_payload(published, sizeof(published), tail, SHARED_MEMORY_ERROR_TAIL_BYTES);
+            if (payload_bytes != 0) payload = published;
         }
     }
     terminal_publisher_.take(selection, payload, payload_bytes);

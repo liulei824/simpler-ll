@@ -11,6 +11,8 @@
 
 #include "worker_manager.h"
 
+#include "common/endpoint_failure_identity.h"
+
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -19,6 +21,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <unordered_map>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -39,6 +43,7 @@
 namespace {
 
 std::string make_shm_name();
+void clear_mailbox_endpoint_identity(MailboxRunEntry *entry) noexcept;
 
 // Read the child-written error message from the mailbox, guaranteeing
 // NUL-termination even if the child wrote exactly MAILBOX_ERROR_MSG_SIZE
@@ -1179,6 +1184,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     entry->observation_requested = 0;
     entry->preparation_disposition = static_cast<int32_t>(MailboxPreparationDisposition::NONE);
     std::memset(entry->error_text, 0, MAILBOX_ERROR_MSG_SIZE);
+    clear_mailbox_endpoint_identity(entry);
     entry->run_epoch = 0;
     entry->protocol = MAILBOX_TASK_PROTOCOL_VERSION;
     entry->run_id = state.run_id;
@@ -1295,6 +1301,70 @@ WorkerCompletion LocalMailboxEndpoint::poisoned_completion(const EntryRecord &re
     };
 }
 
+namespace {
+
+std::mutex &mailbox_endpoint_identity_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_map<uint64_t, MailboxEndpointIdentity> &mailbox_endpoint_identities() {
+    static std::unordered_map<uint64_t, MailboxEndpointIdentity> noted;
+    return noted;
+}
+
+void clear_mailbox_endpoint_identity(MailboxRunEntry *entry) noexcept {
+    if (entry == nullptr) return;
+    entry->endpoint_identity_magic = 0;
+    entry->endpoint_kind = 0;
+    entry->endpoint_op = 0;
+    entry->endpoint_device_id = 0;
+    entry->endpoint_provider_resource_id = 0;
+}
+
+}  // namespace
+
+void note_mailbox_endpoint_identity(uint64_t run_id, const MailboxRunEntry *entry) noexcept {
+    if (run_id == 0 || entry == nullptr) return;
+    const bool trusted = entry->endpoint_identity_magic == kEndpointFailureIdentityMagic &&
+                         endpoint_failure_kind_known(entry->endpoint_kind) &&
+                         endpoint_failure_op_known(entry->endpoint_op);
+    try {
+        std::lock_guard<std::mutex> lock(mailbox_endpoint_identity_mu());
+        auto &noted = mailbox_endpoint_identities();
+        if (!trusted) {
+            noted.erase(run_id);
+            return;
+        }
+        MailboxEndpointIdentity identity{};
+        identity.magic = entry->endpoint_identity_magic;
+        identity.kind = entry->endpoint_kind;
+        identity.op = entry->endpoint_op;
+        identity.device_id = entry->endpoint_device_id;
+        identity.provider_resource_id = entry->endpoint_provider_resource_id;
+        noted[run_id] = identity;
+    } catch (...) {
+        // A missing note leaves this run on the text path.
+    }
+}
+
+bool take_mailbox_endpoint_identity(uint64_t run_id, MailboxEndpointIdentity *out) noexcept {
+    if (out == nullptr) return false;
+    *out = {};
+    if (run_id == 0) return false;
+    try {
+        std::lock_guard<std::mutex> lock(mailbox_endpoint_identity_mu());
+        auto &noted = mailbox_endpoint_identities();
+        const auto found = noted.find(run_id);
+        if (found == noted.end()) return false;
+        *out = found->second;
+        noted.erase(found);
+        return out->magic == kEndpointFailureIdentityMagic;
+    } catch (...) {
+        return false;
+    }
+}
+
 WorkerCompletion LocalMailboxEndpoint::terminal_completion(
     const EntryRecord &record, const MailboxRunEntry *entry, MailboxState state
 ) const {
@@ -1314,6 +1384,7 @@ WorkerCompletion LocalMailboxEndpoint::terminal_completion(
         completion.error_message = "LocalMailboxEndpoint child failed (worker_id=" + std::to_string(caps_.worker_id) +
                                    ", code=" + std::to_string(error_code) +
                                    "): " + std::string(entry->error_text, text_len);
+        note_mailbox_endpoint_identity(record.run_id, entry);
     }
     return completion;
 }
@@ -1581,6 +1652,7 @@ void LocalMailboxEndpoint::release_entry_locked(size_t index) {
     MailboxRunEntry *entry = run_entry(index);
     store_entry_u64(&entry->entry_generation, record.entry_generation + 1);
     store_entry_i32(&entry->state, static_cast<int32_t>(MailboxState::IDLE));
+    clear_mailbox_endpoint_identity(entry);
     // A frame still published for this entry will never be echoed now, so it
     // comes back here rather than waiting for a level that cannot arrive.
     if (record.request_frame < request_frames_.size() && request_frames_[record.request_frame].entry == index) {

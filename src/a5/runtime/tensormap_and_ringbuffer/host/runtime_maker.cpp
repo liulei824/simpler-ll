@@ -64,6 +64,7 @@
 #include "host/kernel_pipeline_contract.h"
 #include "worker/pipeline_contract.h"
 #include "host/raii_scope_guard.h"
+#include "common/endpoint_failure_identity.h"
 #include "common/host_api.h"
 #include "utils/device_arena.h"
 #include "utils/retained_temp_bump.h"
@@ -284,12 +285,24 @@ static bool resolve_ring_config(
  * receives the tail at its own offset, leaving the rest zeroed, so every field
  * the log lines below read resolves as it always did.
  */
+static_assert(
+    kEndpointFailureTailBytes == SHARED_MEMORY_ERROR_TAIL_BYTES, "error-tail length and the identity tail disagree"
+);
+
+extern "C" int simpler_take_endpoint_failure_identity(uint64_t run_epoch, EndpointFailureIdentity *out) {
+    return endpoint_failure_identity_take(run_epoch, out) ? 1 : 0;
+}
+
 static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader *host_header) {
     if (api == nullptr || host_header == nullptr) return 0;
     size_t bytes = 0;
     const void *snapshot = api->run_result(&bytes);
-    if (snapshot == nullptr || bytes != SHARED_MEMORY_ERROR_TAIL_BYTES) return 0;
-    memcpy(reinterpret_cast<uint8_t *>(host_header) + SHARED_MEMORY_ERROR_TAIL_OFFSET, snapshot, bytes);
+    const EndpointFailurePayload viewed = endpoint_failure_read_payload(snapshot, bytes);
+    if (snapshot == nullptr || viewed.overlay_bytes != SHARED_MEMORY_ERROR_TAIL_BYTES) return 0;
+    memcpy(reinterpret_cast<uint8_t *>(host_header) + SHARED_MEMORY_ERROR_TAIL_OFFSET, snapshot, viewed.overlay_bytes);
+    if (endpoint_failure_identity_trusted(viewed.identity)) {
+        endpoint_failure_identity_note(api->run_epoch(), viewed.identity);
+    }
     int32_t orch_error_code = host_header->orch_error_code.load(std::memory_order_relaxed);
     int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
     return runtime_status_from_error_codes(orch_error_code, sched_error_code);

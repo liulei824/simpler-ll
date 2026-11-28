@@ -133,7 +133,7 @@ constexpr size_t mailbox_run_entry_count(size_t granted_sets) { return granted_s
  * One run's whole cross-process state, for its whole life.
  *
  * Separate from the request frame that delivered it, which is the point: a
- * 64 KiB frame is held only for the hand-off, and this ~360 B entry is held for
+ * 64 KiB frame is held only for the hand-off, and this entry is held for
  * the run. POD and contiguous — it is written by a parent and read by its forked
  * child, so it carries no pointer and no C++ type with a vtable or an allocator.
  *
@@ -179,11 +179,42 @@ struct MailboxRunEntry {
     /* Parent, identity-checked while occupied; child acquire-loads in its
        existing mailbox loop. A level request, not an activation or verdict. */
     int32_t observation_requested;
+    /* Child, before the terminal state. Magic 0 means this run published no
+       endpoint identity. device_id is the child's own device. These fields are
+       not part of error_text. */
+    uint32_t endpoint_identity_magic;
+    uint32_t endpoint_kind;
+    uint32_t endpoint_op;
+    uint32_t endpoint_device_id;
+    uint64_t endpoint_provider_resource_id;
 };
 static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,
     "a run-state entry crosses a process boundary, so it must be POD and position-independent"
 );
+static_assert(offsetof(MailboxRunEntry, error_text) == 104, "error_text offset drifted");
+static_assert(
+    offsetof(MailboxRunEntry, endpoint_identity_magic) ==
+        offsetof(MailboxRunEntry, observation_requested) + sizeof(int32_t),
+    "endpoint identity must be appended after the existing entry fields"
+);
+static_assert(
+    sizeof(MailboxRunEntry) == offsetof(MailboxRunEntry, endpoint_provider_resource_id) + sizeof(uint64_t),
+    "endpoint identity tail padding"
+);
+
+struct MailboxEndpointIdentity {
+    uint32_t magic{0};
+    uint32_t kind{0};
+    uint32_t op{0};
+    uint32_t device_id{0};
+    uint64_t provider_resource_id{0};
+};
+
+/** Record the entry's endpoint identity for `run_id`, or forget it when the entry has none. */
+void note_mailbox_endpoint_identity(uint64_t run_id, const MailboxRunEntry *entry) noexcept;
+/** Copy and erase the identity noted for `run_id`. Returns false when none is waiting. */
+bool take_mailbox_endpoint_identity(uint64_t run_id, MailboxEndpointIdentity *out) noexcept;
 // This layout carries no version field, and `validate_mailbox_region` checks a
 // mapping against the `sizeof` of the process doing the checking — so both ends
 // of a version-skewed pair accept their own mapping and then disagree about
@@ -202,7 +233,7 @@ static constexpr size_t MAILBOX_RUN_ENTRY_TABLE_OFFSET = MAILBOX_FRAME_SIZE * (1
  *
  * One control frame, `MAILBOX_REQUEST_FRAMES` request frames, and one run-state
  * entry per run the endpoint may hold plus the hand-offs in flight. Only the
- * entry table grows with the grant, so a deeper context costs ~360 B per run
+ * entry table grows with the grant, so a deeper context costs one stride per run
  * rather than 64 KiB. The Python facade that creates the shared-memory region
  * reads this through the same binding, so both ends derive the size from one
  * place.

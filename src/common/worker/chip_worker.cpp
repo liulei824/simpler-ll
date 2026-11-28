@@ -29,6 +29,7 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cassert>
@@ -1560,8 +1561,10 @@ bool ChipWorker::transfer_native_run(const ChipWorkerNativeRun &run, bool *conte
     if (context_destroyed != nullptr) *context_destroyed = outcome.context_destroyed;
     if (outcome.fault == FinalizeFault::Reserved) return false;
     if (outcome.captured) std::rethrow_exception(outcome.captured);
-    if (outcome.fault != FinalizeFault::None)
+    if (outcome.fault != FinalizeFault::None) {
+        if (outcome.fault == FinalizeFault::Failed) retain_failed_endpoint_identity(run, outcome.endpoint_failure);
         throw std::runtime_error("framework native transfer failed with code " + std::to_string(outcome.rc));
+    }
     return true;
 }
 
@@ -2034,6 +2037,7 @@ void ChipWorker::finalize_native_run_impl(
             "finalize_native_run left the run context in an unknown state " + format_native_run_identity(run)
         );
     case FinalizeFault::Failed:
+        retain_failed_endpoint_identity(run, outcome.endpoint_failure);
         throw std::runtime_error(
             "finalize_native_run failed with code " + std::to_string(outcome.rc) + " " + format_native_run_identity(run)
         );
@@ -2240,8 +2244,69 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
     if (rc != 0) {
         outcome.fault = FinalizeFault::Failed;
         outcome.rc = rc;
+        outcome.endpoint_failure = endpoint_failure_identity(run_epoch);
     }
     return outcome;
+}
+
+EndpointFailureIdentity ChipWorker::endpoint_failure_identity(uint64_t run_epoch) const noexcept {
+    EndpointFailureIdentity identity{};
+    if (runtime_module_ == nullptr || run_epoch == 0) return identity;
+    using TakeFn = int (*)(uint64_t, EndpointFailureIdentity *);
+    const TakeFn take = runtime_module_->optional<TakeFn>("simpler_take_endpoint_failure_identity");
+    if (take == nullptr) return identity;
+    EndpointFailureIdentity loaded{};
+    if (take(run_epoch, &loaded) == 1 && endpoint_failure_identity_trusted(loaded)) identity = loaded;
+    return identity;
+}
+
+void ChipWorker::retain_failed_endpoint_identity(
+    const ChipWorkerNativeRun &run, const EndpointFailureIdentity &identity
+) noexcept {
+    // A mailbox run is the only caller that can publish this note. A direct run
+    // has no entry to write, and keeping its failures would grow without a taker.
+    if (run.run_id == 0 || !endpoint_failure_identity_trusted(identity)) return;
+    try {
+        std::lock_guard<std::mutex> lock(endpoint_failure_mu_);
+        const auto same = [&](const EndpointFailureNote &note) {
+            return note.run_id == run.run_id && note.slot_id == run.slot_id && note.generation == run.generation &&
+                   note.dispatch_id == run.dispatch_id;
+        };
+        endpoint_failure_notes_.erase(
+            std::remove_if(endpoint_failure_notes_.begin(), endpoint_failure_notes_.end(), same),
+            endpoint_failure_notes_.end()
+        );
+        endpoint_failure_notes_.push_back(
+            EndpointFailureNote{
+                run.run_id, static_cast<uint64_t>(run.slot_id), run.generation, run.dispatch_id, identity
+            }
+        );
+    } catch (...) {
+        // The failure still reports through its existing exception. The identity is dropped.
+    }
+}
+
+EndpointFailureIdentity ChipWorker::take_run_endpoint_failure(
+    uint64_t run_id, uint64_t slot_id, uint64_t generation, uint64_t dispatch_id
+) noexcept {
+    EndpointFailureIdentity identity{};
+    if (run_id == 0) return identity;
+    try {
+        std::lock_guard<std::mutex> lock(endpoint_failure_mu_);
+        const auto found = std::find_if(
+            endpoint_failure_notes_.begin(), endpoint_failure_notes_.end(), [&](const EndpointFailureNote &note) {
+                return note.run_id == run_id && note.slot_id == slot_id && note.generation == generation &&
+                       note.dispatch_id == dispatch_id;
+            }
+        );
+        if (found == endpoint_failure_notes_.end()) return identity;
+        identity = found->identity;
+        endpoint_failure_notes_.erase(found);
+    } catch (...) {
+        return {};
+    }
+    if (!endpoint_failure_identity_trusted(identity)) return {};
+    return identity;
 }
 
 RunRetentionProbeReport ChipWorker::probe_run_retention(

@@ -4067,6 +4067,23 @@ NB_MODULE(_task_interface, m) {
             "Validate, copy back, emit diagnostics, and destroy a prepared native run."
         )
         .def(
+            "_take_endpoint_failure_identity",
+            [](ChipWorker &self, uint64_t run_id, uint64_t slot_id, uint64_t generation,
+               uint64_t dispatch_id) -> nb::object {
+                const EndpointFailureIdentity identity =
+                    self.take_run_endpoint_failure(run_id, slot_id, generation, dispatch_id);
+                if (!endpoint_failure_identity_trusted(identity)) return nb::none();
+                nb::dict out;
+                out["magic"] = identity.magic;
+                out["kind"] = identity.kind;
+                out["op"] = identity.op;
+                out["provider_resource_id"] = identity.provider_resource_id;
+                return out;
+            },
+            nb::arg("run_id"), nb::arg("slot_id"), nb::arg("generation"), nb::arg("dispatch_id"),
+            "Take this run's endpoint identity, or None when it published none. A second call returns None."
+        )
+        .def(
             "_probe_run_retention",
             [](ChipWorker &self, const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &successor,
                bool launch_successor, uint32_t boundary_timeout_ms, uint32_t successor_start_timeout_ms,
@@ -5052,4 +5069,42 @@ NB_MODULE(_task_interface, m) {
         nb::arg("handle"), "Return fake-driver VA backing bytes for one native VMM record."
     );
     bind_worker(m);
+    nb::dict entry_offsets = nb::cast<nb::dict>(m.attr("MAILBOX_RUN_ENTRY_OFFSETS"));
+    entry_offsets["endpoint_identity_magic"] =
+        static_cast<uint64_t>(offsetof(MailboxRunEntry, endpoint_identity_magic));
+    entry_offsets["endpoint_kind"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, endpoint_kind));
+    entry_offsets["endpoint_op"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, endpoint_op));
+    entry_offsets["endpoint_device_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, endpoint_device_id));
+    entry_offsets["endpoint_provider_resource_id"] =
+        static_cast<uint64_t>(offsetof(MailboxRunEntry, endpoint_provider_resource_id));
+    m.attr("MAILBOX_RUN_ENTRY_OFFSETS") = entry_offsets;
+    m.attr("_ENDPOINT_FAILURE_IDENTITY_MAGIC") = kEndpointFailureIdentityMagic;
+    m.def(
+        "_note_mailbox_endpoint_identity",
+        [](nb::bytes raw) {
+            if (raw.size() < sizeof(MailboxRunEntry)) {
+                throw std::invalid_argument("mailbox run entry is short");
+            }
+            MailboxRunEntry entry{};
+            std::memcpy(&entry, raw.c_str(), sizeof(entry));
+            note_mailbox_endpoint_identity(entry.run_id, &entry);
+        },
+        nb::arg("entry"),
+        "Record the endpoint identity carried by one run-state entry, or forget it when magic is absent."
+    );
+    m.def(
+        "_take_mailbox_endpoint_identity",
+        [](uint64_t run_id) -> nb::object {
+            MailboxEndpointIdentity identity{};
+            if (!take_mailbox_endpoint_identity(run_id, &identity)) return nb::none();
+            nb::dict out;
+            out["magic"] = identity.magic;
+            out["kind"] = identity.kind;
+            out["op"] = identity.op;
+            out["device_id"] = identity.device_id;
+            out["provider_resource_id"] = identity.provider_resource_id;
+            return out;
+        },
+        nb::arg("run_id"), "Take the endpoint identity noted for this run, or None. A second call returns None."
+    );
 }

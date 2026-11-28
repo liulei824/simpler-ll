@@ -29,6 +29,7 @@ struct ChannelHeader {
 
 void report_endpoint_error(const WorkerChipOrchEndpoint &endpoint) {
     const WorkerChipEndpointError &err = endpoint.error();
+    rt_report_endpoint_identity(err.region_id, static_cast<uint32_t>(err.kind), static_cast<uint32_t>(err.op));
     rt_report_fatal(
         SIMPLER_ERROR_EXPLICIT_ORCH_FATAL,
         "L3-L2 endpoint error op=%s kind=%u region=%llu counter_addr=%llu counter_operand=%d observed_counter=%d "

@@ -34,6 +34,7 @@
 #include "host/chip_swimlane_runs.h"
 #include "callable_artifacts.h"
 #include "platform_comm/ccu/ccu_native_module.h"
+#include "common/endpoint_failure_identity.h"
 #include "native_run_storage_tag.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
@@ -241,6 +242,18 @@ public:
     bool poll_native_run(const ChipWorkerNativeRun &run);
     void wait_native_run(const ChipWorkerNativeRun &run);
     void finalize_native_run(const ChipWorkerNativeRun &run);
+    /**
+     * Endpoint identity noted for `run_epoch`, or magic 0 when this run published
+     * none. Each epoch can be taken once; a second call for the same epoch
+     * returns magic 0.
+     */
+    EndpointFailureIdentity endpoint_failure_identity(uint64_t run_epoch) const noexcept;
+    /**
+     * Identity retained for one failed run, or magic 0 when this run published
+     * none. Each run can be taken once.
+     */
+    EndpointFailureIdentity
+    take_run_endpoint_failure(uint64_t run_id, uint64_t slot_id, uint64_t generation, uint64_t dispatch_id) noexcept;
 
     /**
      * Run #2267's late-read retention fixture over a launched predecessor and a
@@ -1160,6 +1173,9 @@ private:
         bool no_submission_released{false};
         bool context_destroyed{false};
         std::exception_ptr captured;
+        // Trusted identity published with this failure, or magic 0 when there is none.
+        // The exception text does not read it.
+        EndpointFailureIdentity endpoint_failure{};
     };
     // Cleanup facts survive a persisted run error; its code establishes neither.
     void finalize_native_run_impl(
@@ -1176,6 +1192,9 @@ private:
     NativeRunFinalizeOutcome finalize_native_run_epoch(
         uint64_t run_epoch, const ChipWorkerNativeRun *token, FinalizeMode mode, bool deliver_outputs = true
     ) noexcept;
+    /** Keep a failed run's identity until the child that owns the mailbox takes it. */
+    void
+    retain_failed_endpoint_identity(const ChipWorkerNativeRun &run, const EndpointFailureIdentity &identity) noexcept;
     /** Give back a finalization reservation that could not be used; never throws. */
     void clear_finalize_reservation_noexcept(uint64_t run_epoch) noexcept;
     PipelineSlotGenerationFilter pipeline_generations_;
@@ -1214,4 +1233,13 @@ private:
     std::mutex pending_storage_mu_;
     std::unordered_map<void *, CallerStorageReleaseFn> pending_storage_;
     bool finalized_ = false;
+    struct EndpointFailureNote {
+        uint64_t run_id{0};
+        uint64_t slot_id{0};
+        uint64_t generation{0};
+        uint64_t dispatch_id{0};
+        EndpointFailureIdentity identity{};
+    };
+    std::mutex endpoint_failure_mu_;
+    std::vector<EndpointFailureNote> endpoint_failure_notes_;
 };

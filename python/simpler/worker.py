@@ -109,6 +109,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _region_vmm_granularity,
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
+    _take_mailbox_endpoint_identity,
     _worker_host_mapped_region_ack_cleanup_error,
     _worker_host_mapped_region_import_onboard,
     _worker_host_mapped_region_import_sim,
@@ -454,7 +455,13 @@ _OFF_ENTRY_ERROR_TEXT = 104
 # semantic terminal. A count of identities; zero means no capacity report.
 _OFF_ENTRY_ADMISSIBLE_SETS = _OFF_ENTRY_ERROR_TEXT + MAILBOX_ERROR_MSG_SIZE
 _OFF_ENTRY_OBSERVATION_REQUESTED = _OFF_ENTRY_ADMISSIBLE_SETS + 4
-_ENTRY_BYTES = _OFF_ENTRY_OBSERVATION_REQUESTED + 4
+# Appended after every existing field. Magic 0 means this run published no endpoint identity.
+_OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC = _OFF_ENTRY_OBSERVATION_REQUESTED + 4
+_OFF_ENTRY_ENDPOINT_KIND = _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC + 4
+_OFF_ENTRY_ENDPOINT_OP = _OFF_ENTRY_ENDPOINT_KIND + 4
+_OFF_ENTRY_ENDPOINT_DEVICE_ID = _OFF_ENTRY_ENDPOINT_OP + 4
+_OFF_ENTRY_ENDPOINT_RESOURCE_ID = _OFF_ENTRY_ENDPOINT_DEVICE_ID + 4
+_ENTRY_BYTES = _OFF_ENTRY_ENDPOINT_RESOURCE_ID + 8
 # Mirrors MAILBOX_OFF_SHUTDOWN / MAILBOX_SHUTDOWN_REQUESTED: termination is a
 # sticky one-way word on the control frame, not a MailboxState. _OFF_STATE has
 # three writers (parent CONTROL_REQUEST, child CONTROL_DONE, C++
@@ -596,6 +603,20 @@ def _assert_mailbox_wire_constants() -> None:
         "entry.observation_requested": (
             _OFF_ENTRY_OBSERVATION_REQUESTED,
             MAILBOX_RUN_ENTRY_OFFSETS["observation_requested"],
+        ),
+        "entry.endpoint_identity_magic": (
+            _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC,
+            MAILBOX_RUN_ENTRY_OFFSETS["endpoint_identity_magic"],
+        ),
+        "entry.endpoint_kind": (_OFF_ENTRY_ENDPOINT_KIND, MAILBOX_RUN_ENTRY_OFFSETS["endpoint_kind"]),
+        "entry.endpoint_op": (_OFF_ENTRY_ENDPOINT_OP, MAILBOX_RUN_ENTRY_OFFSETS["endpoint_op"]),
+        "entry.endpoint_device_id": (
+            _OFF_ENTRY_ENDPOINT_DEVICE_ID,
+            MAILBOX_RUN_ENTRY_OFFSETS["endpoint_device_id"],
+        ),
+        "entry.endpoint_provider_resource_id": (
+            _OFF_ENTRY_ENDPOINT_RESOURCE_ID,
+            MAILBOX_RUN_ENTRY_OFFSETS["endpoint_provider_resource_id"],
         ),
         # And the request frame's header, which binds a payload to its entry.
         "frame.entry_index": (_OFF_FRAME_ENTRY_INDEX, MAILBOX_REQUEST_FRAME_OFFSETS["entry_index"]),
@@ -2399,6 +2420,38 @@ def _write_entry_error(buf: memoryview, code: int, msg: str = "") -> None:
     _write_error_fields(buf, code, msg, _OFF_ENTRY_ERROR, _OFF_ENTRY_ERROR_TEXT)
 
 
+def _store_entry_endpoint_identity(entry_buf: memoryview, identity: dict[str, int] | None, device_id: int) -> None:
+    """Write the endpoint-identity tail. ``identity`` None clears it. Does not touch ``error_text``."""
+    if identity is None:
+        struct.pack_into("=IIIIQ", entry_buf, _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC, 0, 0, 0, 0, 0)
+        return
+    struct.pack_into(
+        "=IIIIQ",
+        entry_buf,
+        _OFF_ENTRY_ENDPOINT_IDENTITY_MAGIC,
+        int(identity["magic"]),
+        int(identity["kind"]),
+        int(identity["op"]),
+        int(device_id) & 0xFFFFFFFF,
+        int(identity["provider_resource_id"]),
+    )
+
+
+def _write_entry_endpoint_identity(entry_buf: memoryview, cw: Any, device_id: int, *, failed: bool) -> None:
+    """Copy this run's endpoint identity into the entry, or clear it.
+
+    Taken at the same moment as ``error_text``. A run that did not fail, or that
+    published no identity, leaves magic 0 so a reused entry cannot keep the
+    previous run's resource id.
+    """
+    identity = None
+    take = getattr(cw, "_take_endpoint_failure_identity", None) if failed and cw is not None else None
+    if take is not None:
+        run_id, slot_id, generation, dispatch_id = struct.unpack_from("=QQQQ", entry_buf, _OFF_ENTRY_RUN_ID)
+        identity = take(int(run_id), int(slot_id), int(generation), int(dispatch_id))
+    _store_entry_endpoint_identity(entry_buf, identity, device_id if identity else 0)
+
+
 def _write_entry_admissible_sets(entry_addr: int, sets: int) -> None:
     """Publish measured capacity before physical END or semantic terminal.
 
@@ -4110,8 +4163,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # payload is no longer where it could be re-read.
             return any(staged.digest == digest for staged in staged_runs.values())
 
+        def publish_entry_error(entry_buf: memoryview, code: int, msg: str) -> None:
+            """Write error_text and, in the same store, this run's endpoint identity."""
+            _write_entry_error(entry_buf, code, msg)
+            _write_entry_endpoint_identity(entry_buf, cw, device_id, failed=code != 0)
+
         def fail_run(staged: _StagedRun, message: str) -> None:
-            _write_entry_error(staged.entry_buf, 1, message)
+            publish_entry_error(staged.entry_buf, 1, message)
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_FAILED)
 
         def release_request_frame(frame_index: int, entry_addr: int, frame_generation: int) -> None:
@@ -4203,7 +4261,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 # and the entry the instant it observes that state, so a store made afterwards
                 # lands in a live successor's payload or identity.
                 release_request_frame(frame_index, entry_addr, frame_generation)
-                _write_entry_error(entry_buf, 1, message)
+                publish_entry_error(entry_buf, 1, message)
                 _mailbox_store_i32(entry_addr + _OFF_ENTRY_STATE, _TASK_FAILED)
                 return None
             release_request_frame(frame_index, entry_addr, frame_generation)
@@ -4264,7 +4322,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if disposition not in (_VALIDATED_ONLY, _NATIVE_PREPARED):
                 raise RuntimeError(f"chip run lane returned invalid preparation disposition {disposition}")
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_PREPARATION_DISPOSITION, disposition)
-            _write_entry_error(staged.entry_buf, 0, "")
+            publish_entry_error(staged.entry_buf, 0, "")
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _FRAME_STAGED)
             staged.published_disposition = disposition
             if staged.activated:
@@ -4347,7 +4405,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # rc and text first, the terminal state last: from the instant the parent observes
             # that state it is the entry's sole accessor, so everything it will read has to be
             # in place before the store that hands it over. This is the child's final access.
-            _write_entry_error(staged.entry_buf, code, msg)
+            publish_entry_error(staged.entry_buf, code, msg)
             # What this endpoint can hold, measured after this run released its
             # own resources. Published here for the same reason and under the
             # same ordering as the rc: the parent reads it only once it owns the
@@ -4647,7 +4705,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if _mailbox_load_u64(entry_addrs[index] + _OFF_ENTRY_GENERATION) % 2 == 0:
                     continue
                 if _mailbox_load_i32(entry_state_addr) not in (_TASK_DONE, _TASK_FAILED):
-                    _write_entry_error(entry_buf, 1, shutdown_message)
+                    publish_entry_error(entry_buf, 1, shutdown_message)
                     _mailbox_store_i32(entry_state_addr, _TASK_FAILED)
             serve_terminal_host_cleanup()
             for entry_buf in entry_bufs:
@@ -6311,6 +6369,9 @@ class Worker:
         # Per-thread run-finalization depth. Delegated release during the one-shot
         # cleanup cursor must latch fatal without re-entering Worker.close().
         self._run_finalization_depth: dict[int, int] = {}
+        # Endpoint identity of one run, copied out of that run's mailbox entry.
+        # Keyed by run id. Consuming the key drops it; a later run does not see it.
+        self._run_endpoint_identities: dict[int, dict[str, int]] = {}
         # Thread that claimed the current startup epoch (set at NEW->INITIALIZING).
         # Native objects (ChipWorker / _Worker) bind the device to the calling
         # thread (aclrtSetDevice) and are same-thread-only, so their teardown must
@@ -10834,6 +10895,33 @@ class Worker:
             exc,
         )
         return True
+
+    def _adopt_mailbox_endpoint_identity(self, run_id: int) -> None:
+        """Move a noted mailbox identity into this Worker's private table.
+
+        Absent when the child published magic 0. Does not touch the exception
+        that reported the run.
+        """
+        noted = _take_mailbox_endpoint_identity(int(run_id))
+        if not noted:
+            return
+        self._run_endpoint_identities[int(run_id)] = {
+            "device_id": int(noted["device_id"]),
+            "kind": int(noted["kind"]),
+            "op": int(noted["op"]),
+            "provider_resource_id": int(noted["provider_resource_id"]),
+        }
+
+    def _run_endpoint_identity(self, run_id: int) -> dict[str, int] | None:
+        """This run's endpoint identity, or None. Does not consume it."""
+        found = self._run_endpoint_identities.get(int(run_id))
+        if found is None:
+            return None
+        return dict(found)
+
+    def _consume_run_endpoint_identity(self, run_id: int) -> dict[str, int] | None:
+        """Remove and return this run's endpoint identity, or None when it has none."""
+        return self._run_endpoint_identities.pop(int(run_id), None)
 
     def _poison_worker_chip_region_from_endpoint_error(
         self, exc: BaseException, resources: _RunResources | None = None
@@ -15872,6 +15960,8 @@ class Worker:
         *,
         _after_step: Any | None = None,
     ) -> BaseException | None:
+        if native_error is not None:
+            self._adopt_mailbox_endpoint_identity(run_id)
         # A direct-chip run owns no orchestration state: its lane attempts native
         # finalization before reaching terminal, and this worker built no domains,
         # remote slots or chip regions for it. Failed native cleanup is retained
