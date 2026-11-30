@@ -81,10 +81,12 @@ class WorkerChipOrchCounter:
         return int(self._region.descriptor.counter_base) + self._offset
 
     def notify(self, value: int, op: NotifyOp = NotifyOp.Set) -> None:
+        self._region._cover_dead_peer()
         self._region._ensure_live()
         self._region._direct_counter_notify(self._offset, int(value), NotifyOp(op))
 
     def test(self, cmp_value: int, cmp: WaitCmp) -> SignalTestResult:
+        self._region._cover_dead_peer()
         self._region._ensure_live()
         return self._region._direct_counter_test(self._offset, int(cmp_value), WaitCmp(cmp))
 
@@ -126,6 +128,7 @@ class WorkerChipOrchRegion:
         return self._descriptor.scalars()
 
     def payload_write(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
+        self._cover_dead_peer()
         self._ensure_live()
         try:
             self._instance.payload_write(offset, host_buffer, nbytes)
@@ -136,6 +139,7 @@ class WorkerChipOrchRegion:
             raise
 
     def payload_read(self, offset: int, host_buffer: Any, nbytes: int | None = None) -> None:
+        self._cover_dead_peer()
         self._ensure_live()
         try:
             self._instance.payload_read(offset, host_buffer, nbytes)
@@ -160,7 +164,28 @@ class WorkerChipOrchRegion:
         if self._instance.data_plane_error is None:
             self._instance._data_plane_error = error
 
+    def _cover_dead_peer(self) -> None:
+        # Report-class reasons are already specific. Do not consult /proc for them.
+        if not self._worker_owned:
+            return
+        reason = self._instance._unusable_reason
+        if reason is WorkerOwnedRegionReason.PEER_RELEASED or reason is WorkerOwnedRegionReason.FATE_UNKNOWN:
+            return
+        self._owner._note_dead_peer_for_region(self._instance)
+
     def _ensure_live(self) -> None:
+        if self._worker_owned:
+            reason = self._instance._unusable_reason
+            if reason is WorkerOwnedRegionReason.PEER_RELEASED:
+                raise RuntimeError(
+                    f"L3-L2 worker-owned region {self.region_id} is unusable because the chip process "
+                    "released its provider resources; do not use it"
+                )
+            if reason is WorkerOwnedRegionReason.FATE_UNKNOWN:
+                raise RuntimeError(
+                    f"L3-L2 worker-owned region {self.region_id} is unusable; the fate of its device memory "
+                    "is unknown; you can rebuild the Worker"
+                )
         if self.expired:
             if self._worker_owned:
                 raise RuntimeError(self._unusable_worker_owned_message())

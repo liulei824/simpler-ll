@@ -304,6 +304,7 @@ from .task_interface import (
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
+    MAILBOX_OFF_SWEEP_REPORT,
     MAILBOX_OFF_TEARDOWN_REPORT,
     MAILBOX_PREPARATION_DISPOSITION_VALUES,
     MAILBOX_REQUEST_FRAME_OFFSETS,
@@ -312,9 +313,16 @@ from .task_interface import (
     MAILBOX_RUN_ENTRY_STRIDE,
     MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     MAILBOX_STATE_VALUES,
+    MAILBOX_SWEEP_REPORT_BYTES,
+    MAILBOX_SWEEP_REPORT_CAPACITY,
     MAILBOX_TASK_PROTOCOL_VERSION,
     PROV_NOT_LIVE,
     SIMPLER_TEARDOWN_REPORT_BYTES,
+    SWEEP_PART_FAILED,
+    SWEEP_PART_NOT_RUN,
+    SWEEP_PART_RELEASED,
+    SWEEP_REPORT_MAGIC,
+    SWEEP_REPORT_SCHEMA,
     TEARDOWN_REPORT_SCHEMA,
     ArgDirection,
     CallConfig,
@@ -476,7 +484,22 @@ _SHUTDOWN_REQUESTED = 1
 # `schema` sits at offset 0 of the record and is released last, so a reader
 # that acquire-loads _TEARDOWN_REPORT_SCHEMA has the whole record.
 _OFF_TEARDOWN_REPORT = _OFF_SHUTDOWN - SIMPLER_TEARDOWN_REPORT_BYTES - 8
-_MAILBOX_ARGS_CAPACITY = _OFF_TEARDOWN_REPORT - _OFF_TASK_ARGS_BLOB
+# Same reservation the C++ header keeps in front of the teardown record: a
+# 16-byte header plus one 16-byte entry per slot. The args blob ends at this
+# record, not at the teardown record. Import checks the result against the
+# binding so the two derivations cannot drift.
+_SWEEP_REPORT_HEADER = struct.Struct("<IIII")
+_SWEEP_REPORT_ENTRY = struct.Struct("<QII")
+_SWEEP_REPORT_CAPACITY = 64
+_SWEEP_REPORT_MAGIC = 0x53575231
+_SWEEP_REPORT_SCHEMA = 1
+_SWEEP_PART_NOT_RUN = 0
+_SWEEP_PART_RELEASED = 1
+_SWEEP_PART_FAILED = 2
+_SWEEP_REPORT_BYTES = _SWEEP_REPORT_HEADER.size + _SWEEP_REPORT_CAPACITY * _SWEEP_REPORT_ENTRY.size
+_OFF_SWEEP_REPORT = _OFF_TEARDOWN_REPORT - _SWEEP_REPORT_BYTES
+_OFF_SWEEP_REPORT_SCHEMA = _OFF_SWEEP_REPORT + _SWEEP_REPORT_HEADER.size - 4
+_MAILBOX_ARGS_CAPACITY = _OFF_SWEEP_REPORT - _OFF_TASK_ARGS_BLOB
 _OFF_CONTROL_CALLABLE_HASH = _OFF_ARGS + 32
 # MAILBOX_OFF_ERROR_MSG / MAILBOX_ERROR_MSG_SIZE come from the C++
 # nanobind module so the two sides cannot drift.
@@ -568,6 +591,14 @@ def _assert_mailbox_wire_constants() -> None:
     # misplaced read in one process rather than a compile error.
     layout = {
         "MAILBOX_OFF_TEARDOWN_REPORT": (_OFF_TEARDOWN_REPORT, MAILBOX_OFF_TEARDOWN_REPORT),
+        "MAILBOX_OFF_SWEEP_REPORT": (_OFF_SWEEP_REPORT, MAILBOX_OFF_SWEEP_REPORT),
+        "MAILBOX_SWEEP_REPORT_BYTES": (_SWEEP_REPORT_BYTES, MAILBOX_SWEEP_REPORT_BYTES),
+        "MAILBOX_SWEEP_REPORT_CAPACITY": (_SWEEP_REPORT_CAPACITY, MAILBOX_SWEEP_REPORT_CAPACITY),
+        "SWEEP_REPORT_MAGIC": (_SWEEP_REPORT_MAGIC, SWEEP_REPORT_MAGIC),
+        "SWEEP_REPORT_SCHEMA": (_SWEEP_REPORT_SCHEMA, SWEEP_REPORT_SCHEMA),
+        "SWEEP_PART_NOT_RUN": (_SWEEP_PART_NOT_RUN, SWEEP_PART_NOT_RUN),
+        "SWEEP_PART_RELEASED": (_SWEEP_PART_RELEASED, SWEEP_PART_RELEASED),
+        "SWEEP_PART_FAILED": (_SWEEP_PART_FAILED, SWEEP_PART_FAILED),
         "MAILBOX_ARGS_CAPACITY": (_MAILBOX_ARGS_CAPACITY, MAILBOX_ARGS_CAPACITY),
         "MAILBOX_TASK_PROTOCOL_VERSION": (_TASK_PROTOCOL_VERSION, MAILBOX_TASK_PROTOCOL_VERSION),
         # The run-state entry's fields, against `offsetof` on the C++ struct.
@@ -3541,25 +3572,130 @@ def _publish_teardown_report(buf: memoryview, cw: _ChipWorker) -> None:
         return
 
 
+def _sweep_part_outcomes(result: ProviderReleaseResult) -> tuple[int, int]:
+    """Map one sweep result onto the record's payload and counter outcomes."""
+    failed = {failure.part for failure in result.failures}
+
+    def one(kind: RegionPartKind) -> int:
+        if kind in failed:
+            return _SWEEP_PART_FAILED
+        if result.status in (ProviderReleaseStatus.RELEASED, ProviderReleaseStatus.CLEANUP_INCOMPLETE):
+            return _SWEEP_PART_RELEASED
+        return _SWEEP_PART_NOT_RUN
+
+    return one(RegionPartKind.PAYLOAD), one(RegionPartKind.COUNTER)
+
+
+def _publish_provider_sweep_report(buf: memoryview, results: tuple[ProviderReleaseResult, ...]) -> None:
+    """Publish the sweep record, schema word last.
+
+    A count past the record's capacity publishes nothing: the schema word stays
+    unset, which a reader treats as no record. A failure while writing does the
+    same. The schema store is the release that makes the payload visible.
+    """
+    try:
+        schema_addr = _buffer_field_addr(buf, _OFF_SWEEP_REPORT_SCHEMA)
+        _mailbox_store_i32(schema_addr, 0)
+        if len(results) > _SWEEP_REPORT_CAPACITY:
+            return
+        header = _SWEEP_REPORT_HEADER.pack(_SWEEP_REPORT_MAGIC, len(results), _SWEEP_REPORT_CAPACITY, 0)
+        buf[_OFF_SWEEP_REPORT : _OFF_SWEEP_REPORT + _SWEEP_REPORT_HEADER.size] = header
+        entry_at = _OFF_SWEEP_REPORT + _SWEEP_REPORT_HEADER.size
+        for result in results:
+            payload_outcome, counter_outcome = _sweep_part_outcomes(result)
+            raw = _SWEEP_REPORT_ENTRY.pack(int(result.provider_resource_id), payload_outcome, counter_outcome)
+            buf[entry_at : entry_at + _SWEEP_REPORT_ENTRY.size] = raw
+            entry_at += _SWEEP_REPORT_ENTRY.size
+        record_end = _OFF_SWEEP_REPORT + _SWEEP_REPORT_BYTES
+        if entry_at < record_end:
+            buf[entry_at:record_end] = b"\x00" * (record_end - entry_at)
+        _mailbox_store_i32(schema_addr, _SWEEP_REPORT_SCHEMA)
+    except BaseException:  # noqa: BLE001
+        return
+
+
+def _read_provider_sweep_report(buf) -> dict[int, tuple[int, int]] | None:
+    """Return resource id to (payload, counter) outcomes, or None when no complete record."""
+    try:
+        if buf is None:
+            return None
+        if _mailbox_load_i32(_buffer_field_addr(buf, _OFF_SWEEP_REPORT_SCHEMA)) != _SWEEP_REPORT_SCHEMA:
+            return None
+        magic, count, capacity, schema = _SWEEP_REPORT_HEADER.unpack_from(buf, _OFF_SWEEP_REPORT)
+        if (
+            schema != _SWEEP_REPORT_SCHEMA
+            or magic != _SWEEP_REPORT_MAGIC
+            or capacity != _SWEEP_REPORT_CAPACITY
+            or count > capacity
+        ):
+            return None
+        found: dict[int, tuple[int, int]] = {}
+        entry_at = _OFF_SWEEP_REPORT + _SWEEP_REPORT_HEADER.size
+        known = (_SWEEP_PART_NOT_RUN, _SWEEP_PART_RELEASED, _SWEEP_PART_FAILED)
+        for _index in range(count):
+            resource_id, payload_outcome, counter_outcome = _SWEEP_REPORT_ENTRY.unpack_from(buf, entry_at)
+            entry_at += _SWEEP_REPORT_ENTRY.size
+            if resource_id == 0 or resource_id in found:
+                return None
+            if payload_outcome not in known or counter_outcome not in known:
+                return None
+            found[int(resource_id)] = (int(payload_outcome), int(counter_outcome))
+        return found
+    except BaseException:  # noqa: BLE001
+        return None
+
+
+def _proc_status_state(pid: int) -> str | None:
+    """First ``State:`` token, or None when ``/proc/<pid>/status`` is already gone.
+
+    Any other read failure is an empty string: the peer is not observed dead.
+    """
+    path = f"/proc/{int(pid)}/status"
+    try:
+        with open(path, encoding="ascii", errors="replace") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""
+    marker = "State:"
+    for line in text.splitlines():
+        if len(line) < len(marker) or line[: len(marker)] != marker:
+            continue
+        fields = line[len(marker) :].split()
+        if not fields:
+            return ""
+        return fields[0]
+    return ""
+
+
 def _teardown_chip_process_resources(
     import_registry: ImportRegistry,
     cw: _ChipWorker,
     global_domain_store: _L2GlobalDomainStore,
     provider_region_store: ProviderRegionStore,
+    control_buf: memoryview | None = None,
 ) -> None:
     errors: list[BaseException] = []
+    sweep_results: tuple[ProviderReleaseResult, ...] | None = None
     try:
-        import_registry.close()
-    except BaseException as exc:  # noqa: BLE001
-        errors.append(exc)
-    try:
-        _sweep_l2_global_domains(cw, global_domain_store)
-    except BaseException as exc:  # noqa: BLE001
-        errors.append(exc)
-    try:
-        errors.extend(_provider_sweep_debt_errors(provider_region_store.sweep()))
-    except BaseException as exc:  # noqa: BLE001
-        errors.append(exc)
+        try:
+            import_registry.close()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        try:
+            _sweep_l2_global_domains(cw, global_domain_store)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        try:
+            sweep_results = provider_region_store.sweep()
+            errors.extend(_provider_sweep_debt_errors(sweep_results))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+            sweep_results = None
+    finally:
+        if sweep_results is not None and control_buf is not None:
+            _publish_provider_sweep_report(control_buf, sweep_results)
     if not errors:
         return
     aggregated = RuntimeError("chip process resource teardown failed: " + "; ".join(str(item) for item in errors))
@@ -4718,7 +4854,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     try:
         run_staged_frame_loop()
     finally:
-        _teardown_chip_process_resources(import_registry, cw, global_domain_store, provider_region_store)
+        _teardown_chip_process_resources(import_registry, cw, global_domain_store, provider_region_store, buf)
 
 
 def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, identities, log config and prewarm sizing explicitly
@@ -11313,7 +11449,53 @@ class Worker:
                 )
             raise
 
+    def _chip_peer_is_dead(self, worker_id: int) -> bool:
+        """Whether this chip child's ``/proc/<pid>/status`` says ``Z`` or the path is gone.
+
+        No recorded pid is not death: a caller that never started a chip child
+        still releases through the existing path.
+        """
+        if worker_id < 0 or worker_id >= len(self._chip_pids):
+            return False
+        pid = self._chip_pids[worker_id]
+        if type(pid) is not int or pid <= 0:
+            return False
+        state = _proc_status_state(pid)
+        return state is None or state == "Z"
+
+    def _note_dead_peer_for_region(self, instance: RegionInstance) -> None:
+        if self._chip_peer_is_dead(int(instance.worker_id)):
+            instance._note_fate_unknown()
+
+    def _apply_provider_sweep_fates(self) -> None:
+        """Set peer_released or fate_unknown from the control-frame record before sweep.
+
+        A complete record whose two parts are released wins, including over an
+        earlier run_failed mark, and does not consult /proc. No complete record
+        plus a dead chip child is fate_unknown. A living child with no record
+        keeps the reason it already has, so sweep still sends a delegated release.
+        """
+        registry = self._region_instance_registry
+        for instance in tuple(registry._instances.values()):
+            if not registry.is_worker_owned(instance):
+                continue
+            if instance._state is not RegionInstanceState.LIVE:
+                continue
+            worker_id = int(instance.worker_id)
+            buf = None
+            if 0 <= worker_id < len(self._chip_shms):
+                buf = self._chip_shms[worker_id].buf
+            report = _read_provider_sweep_report(buf)
+            if report is not None:
+                outcomes = report.get(int(instance.provider_resource_id))
+                if outcomes == (_SWEEP_PART_RELEASED, _SWEEP_PART_RELEASED):
+                    instance._note_peer_released()
+                continue
+            if self._chip_peer_is_dead(worker_id):
+                instance._note_fate_unknown()
+
     def _sweep_region_instances(self) -> None:
+        self._apply_provider_sweep_fates()
         self._region_instance_registry.sweep()
 
     def _unsafe_to_close_now(self) -> bool:

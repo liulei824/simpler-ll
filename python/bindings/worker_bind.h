@@ -1147,6 +1147,14 @@ inline void bind_worker(nb::module_ &m) {
     m.attr("SIMPLER_TEARDOWN_REPORT_BYTES") = static_cast<int>(SIMPLER_TEARDOWN_REPORT_BYTES);
     m.attr("TEARDOWN_REPORT_SCHEMA") = static_cast<int>(TEARDOWN_REPORT_SCHEMA);
     m.attr("MAILBOX_ARGS_CAPACITY") = static_cast<int>(MAILBOX_ARGS_CAPACITY);
+    m.attr("MAILBOX_OFF_SWEEP_REPORT") = static_cast<int>(MAILBOX_OFF_SWEEP_REPORT);
+    m.attr("MAILBOX_SWEEP_REPORT_BYTES") = static_cast<int>(MAILBOX_SWEEP_REPORT_BYTES);
+    m.attr("MAILBOX_SWEEP_REPORT_CAPACITY") = static_cast<int>(MAILBOX_SWEEP_REPORT_CAPACITY);
+    m.attr("SWEEP_REPORT_MAGIC") = static_cast<int>(SWEEP_REPORT_MAGIC);
+    m.attr("SWEEP_REPORT_SCHEMA") = static_cast<int>(SWEEP_REPORT_SCHEMA);
+    m.attr("SWEEP_PART_NOT_RUN") = static_cast<int>(SWEEP_PART_NOT_RUN);
+    m.attr("SWEEP_PART_RELEASED") = static_cast<int>(SWEEP_PART_RELEASED);
+    m.attr("SWEEP_PART_FAILED") = static_cast<int>(SWEEP_PART_FAILED);
     m.attr("MAILBOX_TASK_PROTOCOL_VERSION") = static_cast<uint32_t>(MAILBOX_TASK_PROTOCOL_VERSION);
     m.attr("MAX_RING_DEPTH") = static_cast<int32_t>(MAX_RING_DEPTH);
     m.attr("MAX_SCOPE_DEPTH") = static_cast<int32_t>(MAX_SCOPE_DEPTH);

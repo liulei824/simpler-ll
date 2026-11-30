@@ -494,6 +494,11 @@ class RegionInstanceRegistry:
     def sweep(self) -> None:
         errors: list[BaseException] = []
         for instance in tuple(self._instances.values()):
+            reason = instance._unusable_reason
+            if reason is WorkerOwnedRegionReason.PEER_RELEASED or reason is WorkerOwnedRegionReason.FATE_UNKNOWN:
+                instance._drop_without_provider_release()
+                self._retire(id(instance))
+                continue
             if not instance._close_attempted and instance._state not in (
                 RegionInstanceState.CLOSED,
                 RegionInstanceState.CLOSE_FAILED,
@@ -652,6 +657,26 @@ class RegionInstance:
         """Record that the previous run failed, unless a more specific reason is already set."""
         if self._unusable_reason is None:
             self._unusable_reason = WorkerOwnedRegionReason.RUN_FAILED
+
+    def _note_peer_released(self) -> None:
+        """Record that the chip child released both parts. Overwrites run_failed, not fate_unknown."""
+        if self._unusable_reason is WorkerOwnedRegionReason.FATE_UNKNOWN:
+            return
+        self._unusable_reason = WorkerOwnedRegionReason.PEER_RELEASED
+
+    def _note_fate_unknown(self) -> None:
+        """Record that the device-memory fate is unknown. Overwrites run_failed, not peer_released."""
+        if self._unusable_reason is WorkerOwnedRegionReason.PEER_RELEASED:
+            return
+        self._unusable_reason = WorkerOwnedRegionReason.FATE_UNKNOWN
+
+    def _drop_without_provider_release(self) -> None:
+        """Leave LIVE without sending a provider release and without raising."""
+        if self._state is RegionInstanceState.CLOSED:
+            return
+        self._close_attempted = True
+        self._close_mapping_leases()
+        self._state = RegionInstanceState.CLOSED
 
     def local_view(self, part: RegionPartKind) -> RegionPartLocalView | None:
         if self._state is not RegionInstanceState.LIVE:

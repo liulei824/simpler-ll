@@ -345,6 +345,46 @@ static constexpr int32_t MAILBOX_SHUTDOWN_REQUESTED = 1;
 static constexpr ptrdiff_t MAILBOX_OFF_TEARDOWN_REPORT =
     MAILBOX_OFF_SHUTDOWN - static_cast<ptrdiff_t>(SIMPLER_TEARDOWN_REPORT_BYTES) - 8;
 static constexpr ptrdiff_t MAILBOX_OFF_TEARDOWN_REPORT_SCHEMA = MAILBOX_OFF_TEARDOWN_REPORT;
+
+// Provider-store sweep record on the control frame, immediately before the
+// teardown record. Reserved on every frame so a task-args blob cannot reach
+// it. `schema` is the last field of the header and the last word stored, with
+// release semantics: a reader that acquire-loads SWEEP_REPORT_SCHEMA has the
+// whole record, and any other value means there is no record. There is no
+// generation field. A count above capacity is not a record: the producer
+// leaves `schema` unset rather than publishing a prefix.
+static constexpr uint32_t SWEEP_REPORT_MAGIC = 0x53575231u;
+static constexpr uint32_t SWEEP_REPORT_SCHEMA = 1u;
+static constexpr uint32_t SWEEP_PART_NOT_RUN = 0u;
+static constexpr uint32_t SWEEP_PART_RELEASED = 1u;
+static constexpr uint32_t SWEEP_PART_FAILED = 2u;
+static constexpr size_t MAILBOX_SWEEP_REPORT_CAPACITY = 64;
+
+struct SweepReportHeader {
+    uint32_t magic;
+    uint32_t count;
+    uint32_t capacity;
+    uint32_t schema;
+};
+
+struct SweepReportEntry {
+    uint64_t provider_resource_id;
+    uint32_t payload_outcome;
+    uint32_t counter_outcome;
+};
+
+static_assert(std::is_standard_layout_v<SweepReportHeader> && std::is_trivially_copyable_v<SweepReportHeader>);
+static_assert(std::is_standard_layout_v<SweepReportEntry> && std::is_trivially_copyable_v<SweepReportEntry>);
+static_assert(sizeof(SweepReportHeader) == 16, "sweep report header is 16 bytes");
+static_assert(sizeof(SweepReportEntry) == 16, "sweep report entry is 16 bytes");
+static_assert(offsetof(SweepReportHeader, schema) == sizeof(SweepReportHeader) - sizeof(uint32_t));
+static constexpr size_t MAILBOX_SWEEP_REPORT_BYTES =
+    sizeof(SweepReportHeader) + MAILBOX_SWEEP_REPORT_CAPACITY * sizeof(SweepReportEntry);
+static constexpr ptrdiff_t MAILBOX_OFF_SWEEP_REPORT =
+    MAILBOX_OFF_TEARDOWN_REPORT - static_cast<ptrdiff_t>(MAILBOX_SWEEP_REPORT_BYTES);
+static constexpr ptrdiff_t MAILBOX_OFF_SWEEP_REPORT_SCHEMA =
+    MAILBOX_OFF_SWEEP_REPORT + static_cast<ptrdiff_t>(offsetof(SweepReportHeader, schema));
+
 static constexpr ptrdiff_t MAILBOX_OFF_TASK_CALLABLE_HASH = MAILBOX_OFF_ARGS;
 static constexpr ptrdiff_t MAILBOX_OFF_TASK_ARGS_BLOB =
     MAILBOX_OFF_TASK_CALLABLE_HASH + static_cast<ptrdiff_t>(CALLABLE_HASH_DIGEST_SIZE);
@@ -352,19 +392,36 @@ static constexpr size_t CTRL_SHM_NAME_BYTES = 32;
 static constexpr ptrdiff_t MAILBOX_OFF_CONTROL_CALLABLE_HASH =
     MAILBOX_OFF_ARGS + static_cast<ptrdiff_t>(CTRL_SHM_NAME_BYTES);
 static_assert(
-    MAILBOX_OFF_TASK_ARGS_BLOB < MAILBOX_OFF_TEARDOWN_REPORT,
-    "mailbox task-args region must precede the teardown record, the shutdown word and the frame "
-    "protocol trailer"
+    MAILBOX_OFF_TASK_ARGS_BLOB < MAILBOX_OFF_SWEEP_REPORT,
+    "mailbox task-args region must precede the sweep record, the teardown record, the shutdown "
+    "word and the frame protocol trailer"
 );
 static_assert(
     MAILBOX_OFF_TEARDOWN_REPORT % 8 == 0,
     "the teardown record starts 8-aligned so its schema word is atomically storable"
 );
-// The teardown record and the shutdown word are reserved on every frame, not
-// just the control frame, so the args region a task frame accepts can never
-// reach either.
+static_assert(
+    MAILBOX_OFF_SWEEP_REPORT % 8 == 0, "the sweep record starts 8-aligned so its schema word is atomically storable"
+);
+static_assert(
+    MAILBOX_OFF_SWEEP_REPORT + static_cast<ptrdiff_t>(MAILBOX_SWEEP_REPORT_BYTES) == MAILBOX_OFF_TEARDOWN_REPORT,
+    "the sweep record runs from its offset up to the teardown record and does not pass it"
+);
+static_assert(
+    MAILBOX_OFF_SWEEP_REPORT + static_cast<ptrdiff_t>(MAILBOX_SWEEP_REPORT_BYTES) <=
+        static_cast<ptrdiff_t>(MAILBOX_FRAME_SIZE),
+    "the sweep record stays inside the frame"
+);
+static_assert(MAILBOX_OFF_SWEEP_REPORT == 64112, "sweep report offset");
+static_assert(MAILBOX_SWEEP_REPORT_BYTES == 1040, "sweep report is 1040 bytes");
+static_assert(MAILBOX_OFF_TEARDOWN_REPORT == 65152, "teardown record offset");
+static_assert(MAILBOX_OFF_TASK_ARGS_BLOB == 1208, "task-args blob offset");
+// The sweep record, the teardown record and the shutdown word are reserved on
+// every frame, not just the control frame, so the args region a task frame
+// accepts can never reach them. Only the control frame publishes a sweep record.
 static constexpr size_t MAILBOX_ARGS_CAPACITY =
-    static_cast<size_t>(MAILBOX_OFF_TEARDOWN_REPORT) - static_cast<size_t>(MAILBOX_OFF_TASK_ARGS_BLOB);
+    static_cast<size_t>(MAILBOX_OFF_SWEEP_REPORT) - static_cast<size_t>(MAILBOX_OFF_TASK_ARGS_BLOB);
+static_assert(MAILBOX_ARGS_CAPACITY == 62904, "args capacity after the sweep reservation");
 // The blob's element is the wire `Tensor` (144 B), not the device `ChipTensor` (128 B), so a frozen
 // descriptor size and a frame size that cannot hold CHIP_MAX_TENSOR_ARGS of them fail the build
 // rather than the first 256-tensor task.
@@ -474,7 +531,7 @@ struct ControlCopyRequest {
 
 static_assert(std::is_trivially_copyable_v<ControlCopyRequest> && std::is_standard_layout_v<ControlCopyRequest>);
 static_assert(
-    MAILBOX_OFF_ARGS + static_cast<ptrdiff_t>(sizeof(ControlCopyRequest)) <= MAILBOX_OFF_SHUTDOWN,
+    MAILBOX_OFF_ARGS + static_cast<ptrdiff_t>(sizeof(ControlCopyRequest)) <= MAILBOX_OFF_SWEEP_REPORT,
     "control copy request overflows the control frame's args region"
 );
 
