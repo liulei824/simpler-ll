@@ -15,15 +15,16 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto *sources = reinterpret_cast<const peer::Endpoint *>(mla_address(args[1]));
     pipe_sync();
     barrier.sync();
-    if (owner >= 80) {
-        auto *target = mla_address(args[0]);
-        auto hidden = [&](unsigned shard, uint64_t bytes) {
-            const auto &source = sources[shard];
-            if (!source.sram_visible || source.extent < bytes) __builtin_trap();
-            return reinterpret_cast<const uint8_t *>(source.sram);
-        };
-        exchange::gather_rows(pe, 1, 2, exchange::UniformColumns{1024}, hidden, target);
-    }
+    // Each KV owner 80+4*local+child reads the two consecutive QA NORM shards of 1024 B.
+    // K201 publishes those shards at HC offset 182720; K1 later writes PACKED/QA and leaves NORM intact.
+    if (owner < 80 || owner >= 120) __builtin_trap();
+    auto *target = mla_address(args[0]);
+    auto hidden = [&](unsigned shard, uint64_t bytes) {
+        const auto &source = sources[shard];
+        if (!source.sram_visible || source.extent < bytes) __builtin_trap();
+        return reinterpret_cast<const uint8_t *>(source.sram);
+    };
+    exchange::gather_rows(pe, 1, 2, exchange::UniformColumns{1024}, hidden, target);
     pipe_sync();
     barrier.sync();
 }

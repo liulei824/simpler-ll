@@ -13,7 +13,15 @@ import json
 from collections import deque
 from pathlib import Path
 
-ROLE_KERNELS = {"projection": {1}, "qa": {14}, "q": {17, 137}, "kv": {18}, "cache": {20}}
+ROLE_KERNELS = {
+    "norm": {201},
+    "hidden": {229},
+    "projection": {1},
+    "qa": {14},
+    "q": {17, 137},
+    "kv": {18},
+    "cache": {20},
+}
 
 
 def _task_id(value):
@@ -60,12 +68,21 @@ def _independent(graph, branch, kv):
             assert path is None, f"QA/Q and KV have an unexpected ancestor path: {' -> '.join(path)}"
 
 
+def _require_paths(graph, sources, targets, label):
+    for source in sorted(sources):
+        for target in sorted(targets):
+            path = _path(graph, source, {target})
+            assert path is not None, f"missing {label} path {source} -> {target}"
+
+
 def assert_front_branch_independence(deps_path, *, separate_attention=False):
     """Validate one Device's real depgen graph and return JSON-ready evidence.
 
-    QA14 feeds Q17/137 through explicit task edges. QA/Q and the KV18 to K20
-    branch share no ancestor path. They can join at Query delivery (K216).
-    Task IDs remain exact strings, independent of task order and numeric width.
+    K201 feeds both K1 and K229. K229 feeds K18. QA14 feeds Q17/137 through
+    explicit task edges. QA/Q and the K229 to K18 to K20 branch share no
+    ancestor path, including K1 and K229. They can join at Query delivery
+    (K216). Task IDs remain exact strings, independent of task order and
+    numeric width.
     """
     document = json.loads(Path(deps_path).read_text())
     _, _, evidence = _front_graph(document, separate_attention=separate_attention)
@@ -115,7 +132,15 @@ def _front_graph(document, *, separate_attention=False):
             if indegrees[successor] == 0:
                 pending.append(successor)
     assert visited == len(graph), "actual depgen task graph contains a cycle"
-    _independent(graph, roles["projection"] | roles["qa"] | roles["q"], roles["kv"] | roles["cache"])
+    qa_branch = roles["projection"] | roles["qa"] | roles["q"]
+    kv_branch = roles["hidden"] | roles["kv"] | roles["cache"]
+    _independent(graph, qa_branch, kv_branch)
+    _require_paths(graph, roles["norm"], roles["projection"], "K201 to K1")
+    _require_paths(graph, roles["norm"], roles["hidden"], "K201 to K229")
+    _require_paths(graph, roles["hidden"], roles["kv"], "K229 to K18")
+    _require_paths(explicit, roles["norm"], roles["projection"], "explicit K201 to K1")
+    _require_paths(explicit, roles["norm"], roles["hidden"], "explicit K201 to K229")
+    _require_paths(explicit, roles["hidden"], roles["kv"], "explicit K229 to K18")
     qa_to_q = {}
     for q_id in sorted(roles["q"]):
         paths = [_path(explicit, qa_id, {q_id}) for qa_id in sorted(roles["qa"])]
@@ -162,10 +187,10 @@ def _layer_plan(child, active, *, engram=False):
     plan = {
         **({104: (20, ())} if engram else {}),
         201: (20, (104,) if engram else ()),
-        229: (30, (201,)),
+        229: (10, (201,)),
         18: (10, (229,)),
         20: (8, (18,)),
-        61: (20, (201, 229)),
+        61: (20, (201,)),
     }
     if child == 0:
         plan[132] = (8, (61,))
@@ -174,7 +199,7 @@ def _layer_plan(child, active, *, engram=False):
     plan.update(
         {
             131: (20, (201, 61, 132) if child == 0 else (201, 61)),
-            1: (20, (229, 131)),
+            1: (20, (201, 131)),
             14: (20, (1,)),
             226: (20, (14,)),
             17: (16, (226,)),
@@ -250,7 +275,7 @@ def assert_layer_graph(document, child, active, *, orders=None):
     plan = _layer_plan(child, active, engram=orders is not None and 104 in orders)
     ids = _layer_roles(actual, plan, explicit)
     dense = {ids[k] for k in (61, 132, 131, 226, "qb") if k in ids}
-    _independent(graph, dense, {ids[18], ids[20]})
+    _independent(graph, dense, {ids[229], ids[18], ids[20]})
     pair = {ids[138], ids[134]}
     scan = assert_scan_attention_graph(
         dict(
