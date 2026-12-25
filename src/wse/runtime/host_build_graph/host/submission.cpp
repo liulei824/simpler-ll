@@ -10,6 +10,7 @@
  */
 #include "graph_builder.h"
 #include "submission.h"
+#include "sram_access.h"
 #include <algorithm>
 #include <set>
 #include <cstdio>
@@ -179,6 +180,7 @@ TaskOutputTensors submit_impl(
         if (recording && !launch.group_ids.empty())
             throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
         WseKernelLaunch captured;
+        std::vector<WseBoundaryView> independent_gm_views;
         if (comm) captured.comm = *comm;
         if (managed) {
             require_auto(ctx);
@@ -285,6 +287,8 @@ TaskOutputTensors submit_impl(
                 }
                 block.tensors[i].copy(tensor);
                 if (collect_accesses) {
+                    if (state.communication_enabled && !recording)
+                        wse::collect_home_gm_view(state, tensor, input->tag(i), independent_gm_views);
                     // AutoSram tracks exact ranges, including holes in pitched DMA.
                     tensors[tags.size()] = &tensor;
                     tags.push_back(managed && !tensor.manual_dep ? TensorArgType::NO_DEP : input->tag(i));
@@ -339,6 +343,8 @@ TaskOutputTensors submit_impl(
         std::lock_guard lock(state.launches_mutex);
         auto &dest = recording ? state.launches.graphs[recording->graph_key] : state.launches.ordinary;
         dest.emplace(result.task_id().local_id(), std::move(captured));
+        for (const auto &view : independent_gm_views)
+            state.independent_gm_views.push_back({view, result.task_id().local_id()});
         return result;
     } catch (const std::exception &error) {
         std::fprintf(
@@ -422,6 +428,28 @@ TaskOutputTensors submit_comm(OrchContext *ctx, const CoreTaskArgs &args, const 
     }
 }
 }  // namespace
+
+// Ordinary task operands or Graph invocation boundaries may use independent home GM.
+// Foreign/imported windows, heap and hidden staging memory are not eligible.
+void wse::collect_home_gm_view(
+    const WseLaunchState &state, const simpler::hbg::Tensor &tensor, TensorArgType tag,
+    std::vector<WseBoundaryView> &views
+) {
+    WseBoundaryView view{};
+    if (tag == TensorArgType::INPUT || tag == TensorArgType::INOUT) view.access |= WseBoundaryRead;
+    if (tag == TensorArgType::OUTPUT_EXISTING || tag == TensorArgType::INOUT) view.access |= WseBoundaryWrite;
+    if (!view.access || !wse::tensor_span(tensor, view.base, view.bytes)) return;
+    for (const auto &mapping : state.global_windows) {
+        const auto &window = mapping.window;
+        if (mapping.domain_id != state.launches.device_id || mapping.mapping_id || mapping.read_only ||
+            tensor.buffer.addr < window.base || tensor.buffer.addr - window.base >= window.bytes ||
+            tensor.buffer.size > window.bytes - (tensor.buffer.addr - window.base))
+            continue;
+        wse::tensor_byte_layout(tensor, view);
+        views.push_back(view);
+        return;
+    }
+}
 
 void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     static_cast<OrchOps &>(ops) = *ctx->ops;

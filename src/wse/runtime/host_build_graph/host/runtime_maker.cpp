@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include "sram_access.h"
 #include <atomic>
 #include <cerrno>
 #include <sys/resource.h>
@@ -39,6 +40,7 @@
 #include <sstream>
 #include <string>
 #include <utility>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -613,6 +615,8 @@ bool create_scheduler_state(
     const auto &tensor_waits = launch_records.tensor_waits;
     const auto notify_offset = reserve(notifications.size() * sizeof(WseTensorNotify), alignof(WseTensorNotify));
     const auto tensor_waits_offset = reserve(tensor_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
+    const auto &boundary = launch_records.boundary_views;
+    const auto boundary_offset = reserve(boundary.size() * sizeof(WseBoundaryView), alignof(WseBoundaryView));
     const auto pool_offset = reserve(launch_records.pools.size() * sizeof(WsePoolPlan), alignof(WsePoolPlan));
     const auto storage_offset =
         reserve(launch_records.storage.size() * sizeof(WseStoragePlan), alignof(WseStoragePlan));
@@ -877,6 +881,9 @@ bool create_scheduler_state(
     descriptor->tensor_waits_offset = tensor_waits_offset;
     descriptor->tensor_wait_count = tensor_waits.size();
     copy_table(tensor_waits_offset, tensor_waits);
+    descriptor->boundary_offset = boundary_offset;
+    descriptor->boundary_count = boundary.size();
+    copy_table(boundary_offset, boundary);
     descriptor->pool_offset = pool_offset;
     descriptor->pool_count = launch_records.pools.size();
     copy_table(pool_offset, launch_records.pools);
@@ -1035,12 +1042,118 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     return total_tasks;
 }
 
+// Graph bodies are recorded against virtual parameters, so collect the actual
+// invocation's ordinary boundary instead. Each shell has its own real addresses;
+// the template contract supplies their roles (including output-only producers).
+// This participates in the same task-ordered role inference as direct operands.
+bool collect_graph_home_gm_views(GraphHostState &graph_state, WseLaunchState &state) {
+    std::vector<WseBoundaryView> views;
+    const size_t count = graph_host_upload_count(graph_state);
+    for (size_t index = 0; index < count; ++index) {
+        const auto upload = graph_host_upload(graph_state, index);
+        if (!upload || !upload->outer_slot) return false;
+        const auto entry = graph_state.graphs.find(upload->graph_key);
+        if (entry == graph_state.graphs.end()) return false;
+        const auto &roles = entry->second.boundary_match_info.tensors;
+        const auto &payload = upload->outer_slot->to_payload();
+        if (payload.tensor_count < 0 || static_cast<size_t>(payload.tensor_count) != roles.size()) return false;
+        const auto id = upload->outer_slot->to_descriptor().task_id;
+        if (!id.is_global()) return false;
+        views.clear();
+        for (int32_t i = 0; i < payload.tensor_count; ++i)
+            wse::collect_home_gm_view(state, payload.tensor_data()[i], roles[i].tag, views);
+        for (const auto &view : views)
+            state.independent_gm_views.push_back({view, static_cast<uint32_t>(id.local_id())});
+    }
+    return true;
+}
+
+// Preserve occupied bytes and accepted TaskArgs directions, rather than admitting
+// the full backing buffer or requiring a communication-specific declaration.
+void record_boundary_views(
+    WseLaunchRecords &records, const ChipTaskArgs &args, const PlatformChipArgs &accepted, int32_t pool_count,
+    std::vector<WseIndependentGmView> &independent_gm_views
+) {
+    std::vector<WseBoundaryView> explicit_views;
+    for (int i = 0; i < args.tensor_count() - pool_count; ++i) {
+        const auto &tensor = args.tensor(i).ref();
+        WseBoundaryView view{};
+        if (!tensor.is_device_memory() || !wse::tensor_span(tensor, view.base, view.bytes)) continue;
+        const auto dir = accepted.tensor(i).direction();
+        if (dir == ArgDirection::IN || dir == ArgDirection::INOUT) view.access |= WseBoundaryRead;
+        if (dir == ArgDirection::OUT || dir == ArgDirection::INOUT) view.access |= WseBoundaryWrite;
+        explicit_views.push_back(view);
+        if (!view.access) continue;
+        wse::tensor_byte_layout(tensor, view);
+        records.boundary_views.push_back(view);
+    }
+    const auto overlaps = [](const WseBoundaryView &a, const WseBoundaryView &b) {
+        return a.base < b.base + b.bytes && b.base < a.base + a.bytes;
+    };
+    // An independent ordinary task/Graph operand never extends the explicit callable
+    // binding, even through a hole or across one of its edges. A later local
+    // consumer of an earlier output-only operand likewise cannot prove that
+    // those bytes were readable on entry to the run (a passive Read may arrive
+    // before that producer runs). Track prior write-only spans conservatively.
+    std::sort(independent_gm_views.begin(), independent_gm_views.end(), [](const auto &a, const auto &b) {
+        return std::pair{a.task, a.view.access == WseBoundaryWrite} <
+               std::pair{b.task, b.view.access == WseBoundaryWrite};
+    });
+    std::map<uint64_t, uint64_t> prior_outputs;
+    const auto independent_begin = records.boundary_views.size();
+    for (auto &candidate : independent_gm_views) {
+        auto &view = candidate.view;
+        const bool explicit_binding = std::any_of(explicit_views.begin(), explicit_views.end(), [&](const auto &bound) {
+            return overlaps(view, bound);
+        });
+        const uint64_t end = view.base + view.bytes;
+        auto it = prior_outputs.lower_bound(view.base);
+        if (it != prior_outputs.begin() && std::prev(it)->second > view.base) --it;
+        if (it != prior_outputs.end() && it->first < end) view.access &= ~WseBoundaryRead;
+        if (!view.access) continue;
+        if (view.access == WseBoundaryWrite) {
+            uint64_t begin = view.base, last = end;
+            while (it != prior_outputs.end() && it->first <= last) {
+                begin = std::min(begin, it->first);
+                last = std::max(last, it->second);
+                it = prior_outputs.erase(it);
+            }
+            prior_outputs.emplace(begin, last);
+        }
+        if (!explicit_binding) records.boundary_views.push_back(view);
+    }
+    // Many tasks may use the same ordinary view. Publish each exact geometry
+    // once, combining only the proven access bits, not its surrounding buffer.
+    auto geometry_less = [](const WseBoundaryView &a, const WseBoundaryView &b) {
+        const auto akey = std::tie(a.base, a.bytes, a.dense_bytes, a.dims);
+        const auto bkey = std::tie(b.base, b.bytes, b.dense_bytes, b.dims);
+        if (akey != bkey) return akey < bkey;
+        for (uint32_t i = 0; i < a.dims; ++i) {
+            if (a.strides[i] != b.strides[i]) return a.strides[i] < b.strides[i];
+            if (a.shapes[i] != b.shapes[i]) return a.shapes[i] < b.shapes[i];
+        }
+        return false;
+    };
+    auto first = records.boundary_views.begin() + independent_begin;
+    std::sort(first, records.boundary_views.end(), geometry_less);
+    auto out = first;
+    for (auto it = first; it != records.boundary_views.end(); ++it) {
+        if (out != first && !geometry_less(*std::prev(out), *it)) {
+            std::prev(out)->access |= it->access;
+        } else {
+            *out++ = *it;
+        }
+    }
+    records.boundary_views.erase(out, records.boundary_views.end());
+}
+
 int32_t run_host_orchestration(
     Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, RuntimeContext *rt,
     DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
     void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan,
     const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
-    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const PlatformChipArgs &accepted
+    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const PlatformChipArgs &accepted,
+    bool communication_enabled
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1075,7 +1188,8 @@ int32_t run_host_orchestration(
     OrchestratorState orchestrator{};
     const auto *entry_points = static_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
     WseLaunchState launch_state(
-        global_windows, sync_windows, sram, device_id, orch_l2, accepted, entry_points->pool_count
+        global_windows, sync_windows, sram, device_id, orch_l2, accepted, entry_points->pool_count,
+        communication_enabled
     );
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
@@ -1276,6 +1390,15 @@ int32_t run_host_orchestration(
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;
+    if (communication_enabled) {
+        if (!collect_graph_home_gm_views(*graph_state, launch_state)) {
+            LOG_ERROR("host-orch: invalid Graph boundary roles for WSE communication");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        record_boundary_views(
+            launch_state.launches, orch_l2, accepted, entry_points->pool_count, launch_state.independent_gm_views
+        );
+    }
     plan.launches = std::move(launch_state.launches);
     return total_tasks;
 }
@@ -1471,7 +1594,7 @@ extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
     const WorkerLayout *worker_layout, const std::vector<wse::GlobalMemoryWindow> &global_windows,
     const std::vector<wse::KernelSyncWindow> &sync_windows, const std::vector<wse::SramAllocation> &sram,
-    uint32_t device_id
+    uint32_t device_id, bool communication_enabled
 ) {
     if (worker_layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (runtime == nullptr) {
@@ -1686,7 +1809,7 @@ extern "C" int bind_callable_to_runtime_impl(
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
             runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2,
-            *plan, global_windows, sync_windows, sram, device_id, *orch_args
+            *plan, global_windows, sync_windows, sram, device_id, *orch_args, communication_enabled
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

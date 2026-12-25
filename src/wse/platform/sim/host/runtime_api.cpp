@@ -879,7 +879,10 @@ int simpler_prepare_run(
 
         {
             STRACE("chip.run.bind");
-            rc = runner->bind_callable_to_runtime(*state->runtime, callable_id, &state->host_api, args);
+            rc = runner->bind_callable_to_runtime(
+                *state->runtime, callable_id, &state->host_api, args,
+                descriptor->provenance.group_size > 1 && runner->supports_group_urma()
+            );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
         // The bind prepared this run's device image into staging the slot owns;

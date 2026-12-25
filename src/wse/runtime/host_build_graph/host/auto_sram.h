@@ -92,6 +92,7 @@ private:
     std::vector<OrderCheck> order_checks_;
     std::vector<Access> untracked_;
     SramView resolve(const simpler::hbg::Tensor &tensor) const;
+    void require_outside_pools(uint64_t start, uint64_t bytes) const;
     bool external_input(uint64_t start, uint64_t bytes, bool write) const;
     void track_delivery(Root &root, const Access &op, uint32_t slot, WseLaunchRecords &records);
     void access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps);

@@ -10,7 +10,6 @@
  */
 #include "auto_sram.h"
 #include <algorithm>
-#include <array>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -85,25 +84,9 @@ bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) { return a < b ? b
 // Enumerate only occupied runs, preserving holes in pitched and transposed views.
 template <class Emit>
 void ranges(const View &view, Emit emit) {
-    // Traverse in physical order so a dense transpose still emits a single range.
-    std::array<unsigned, MAX_TENSOR_DIMS> order{};
-    unsigned dims = 0;
-    for (unsigned i = 0; i < view.ndims; ++i)
-        if (view.shapes[i] > 1) order[dims++] = i;
-    std::sort(order.begin(), order.begin() + dims, [&](unsigned a, unsigned b) {
-        return view.strides[a] > view.strides[b];
-    });
-    const uint64_t unit = get_element_size(view.dtype);
-    uint64_t width = unit;
-    while (dims && uint64_t(view.strides[order[dims - 1]]) * unit == width)
-        width *= view.shapes[order[--dims]];
-    auto visit = [&](auto &self, unsigned dim, uint64_t pos) -> void {
-        if (dim == dims) return emit(pos, width);
-        const auto axis = order[dim];
-        for (uint32_t i = 0; i < view.shapes[axis]; ++i)
-            self(self, dim + 1, pos + uint64_t(i) * view.strides[axis] * unit);
-    };
-    visit(visit, 0, 0);
+    TensorByteLayout layout{};
+    tensor_byte_layout(view, layout, false);
+    for_each_occupied_range(layout, emit);
 }
 }  // namespace
 
@@ -283,6 +266,11 @@ AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const
     return {src, {kind, dst, t, target, generation, previous, counter.id}};
 }
 
+void AutoSram::require_outside_pools(uint64_t start, uint64_t bytes) const {
+    for (const auto &[core, pool] : pools_)
+        require(!overlaps(pool.base, pool.bytes, start, bytes), "fixed operand overlaps WSE graph pool");
+}
+
 // A boundary OUT can be forwarded only after the graph has written the exact run.
 bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const {
     // An explicit boundary view constrains access even inside a writable GM mapping.
@@ -302,11 +290,9 @@ bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const 
         const auto delta = start - base;
         if (delta >= length || bytes > length - delta) continue;
         if (!arg.is_contiguous) {
-            bool covered = false;
-            ranges(arg, [&](uint64_t pos, uint64_t width) {
-                if (pos <= delta && bytes <= width && delta - pos <= width - bytes) covered = true;
-            });
-            if (!covered) continue;
+            TensorByteLayout layout{};
+            tensor_byte_layout(arg, layout);
+            if (!occupied_bytes(layout, delta, bytes)) continue;
         }
         return direction != ArgDirection::OUT;
     }
@@ -427,13 +413,7 @@ void AutoSram::track_block(
             storage.version = v.version;
         } else {
             require(v.buffer.addr < logical_base, "foreign WSE logical storage");
-            for (const auto &entry : pools_) {
-                const auto &pool = entry.second;
-                require(
-                    !overlaps(pool.base, pool.bytes, region.address, region.bytes),
-                    "fixed operand overlaps WSE graph pool"
-                );
-            }
+            require_outside_pools(region.address, region.bytes);
             if (v.manual_dep || dir == TensorArgType::NO_DEP) {
                 ranges(v, [&](uint64_t pos, uint64_t size) {
                     const auto start = region.address + pos;
