@@ -16,4 +16,9 @@ struct Layout {
         requests, external_q, external_s, pair, dispatch, root, shared;
 };
 static_assert(sizeof(Layout) == 19 * 4);
+
+// Nonzero role bits [42:47] encode layer + 1 on EP2 routed roots only.
+constexpr unsigned PacketBytes = 8 * (5120 + 160 + 8);
+constexpr unsigned ReadyOffset = 2 * PacketBytes;
+constexpr unsigned ExchangeBytes = ReadyOffset + sizeof(uint32_t);
 }  // namespace dsv41::gate

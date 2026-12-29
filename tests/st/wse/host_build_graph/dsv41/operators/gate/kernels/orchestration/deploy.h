@@ -20,11 +20,15 @@
 namespace dsv41::gate {
 
 inline void deploy(const ChipTaskArgs &root) {
-    constexpr unsigned Blocks = 120, Header = 3;
-    if (unsigned(root.tensor_count()) < Blocks || unsigned(root.scalar_count()) != Header + Blocks)
+    constexpr unsigned Blocks = 120, Header = 3, TxBase = Header + Blocks;
+    const bool ep2 = root.scalar_count() == TxBase + 6;
+    if (unsigned(root.tensor_count()) < Blocks || (!ep2 && root.scalar_count() != TxBase))
         throw std::invalid_argument("invalid gate root arguments");
     const auto device = rt_wse_device_id(), groups = root.scalar<unsigned>(0);
-    const unsigned capacity = root.scalar<unsigned>(1), extra = root.scalar<unsigned>(2);
+    const unsigned capacity = root.scalar<unsigned>(1);
+    const auto control = root.scalar<uint64_t>(2);
+    const unsigned peer_rank = control >> 32;
+    unsigned routed_slots = 0;
     const unsigned score_group = groups & 7, dispatch_group = groups >> 3;
     if (!capacity || capacity % 8 || score_group >= WSE_GROUP_COUNT || dispatch_group >= WSE_GROUP_COUNT ||
         score_group == dispatch_group)
@@ -41,7 +45,7 @@ inline void deploy(const ChipTaskArgs &root) {
         const uint64_t word = root.scalar<uint64_t>(Header + rank);
         const unsigned slot = static_cast<unsigned>((word >> 16) & 7u);
         if (slot > 4) throw std::invalid_argument("invalid gate role slot");
-        if (word >> 42) throw std::invalid_argument("invalid gate role word");
+        const auto layer_tag = word >> 42;
         const unsigned core = static_cast<unsigned>(word & 255u);
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid gate owner");
         seen[core] = true;
@@ -54,12 +58,23 @@ inline void deploy(const ChipTaskArgs &root) {
         v.manual_dep = true;
         if (!v.is_contiguous || v.dtype != DataType::UINT8 || v.nbytes() < sizeof(Layout))
             throw std::invalid_argument("invalid gate frame");
+        uint64_t local_tx = 0, remote_tx = 0;
+        if (layer_tag) {
+            if (!ep2 || layer_tag > 40 || !slot || slot > 3 || ((word >> 19) & 0x7fffff) || peer_rank > 1 ||
+                capacity != 24 || v.nbytes() < sizeof(Layout) + ExchangeBytes || (routed_slots & (1u << slot)))
+                throw std::invalid_argument("invalid gate EP2 root");
+            routed_slots |= 1u << slot;
+            const unsigned pair = TxBase + 2 * (slot - 1);
+            local_tx = root.scalar<uint64_t>(pair);
+            remote_tx = root.scalar<uint64_t>(pair + 1);
+        }
         auto &block = blocks[rank];
         block.add_inout(v);
-        block.add_scalar(capacity, extra, device, word, groups);
+        block.add_scalar(capacity, control, device, word, groups, local_tx, remote_tx);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
+    if (ep2 && routed_slots != 0b1110) throw std::invalid_argument("missing gate EP2 root");
     orchestration::define_group(score_group, scoring, true);
     orchestration::define_group(dispatch_group, members, true);
     CoreTaskArgs invocation;

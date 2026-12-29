@@ -58,7 +58,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     core = CoreCallable.build(
-        signature=[D.INOUT] + [D.SCALAR] * 5,
+        signature=[D.INOUT] + [D.SCALAR] * 7,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -99,7 +99,10 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None):
 def _header(binding, *, group_ids):
     if len(group_ids) != 2 or len(set(group_ids)) != 2 or any(g not in range(8) for g in group_ids):
         raise ValueError("Gate requires two distinct groups")
-    return (group_ids[0] + 8 * group_ids[1], binding["capacity"], binding["external_rows"])
+    # The low word remains the single-rank external row count, even for peer rank zero.
+    config = binding.get("ep2_config")
+    control = binding["external_rows"] | ((config.peer_rank << 32) if config is not None else 0)
+    return (group_ids[0] + 8 * group_ids[1], binding["capacity"], control)
 
 
 def stage_views(binding, *, group_ids):
